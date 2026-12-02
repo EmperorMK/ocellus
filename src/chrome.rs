@@ -529,6 +529,24 @@ pub fn launch_chrome() -> Result<LaunchedChrome, String> {
             args.push("--headless=new".to_string());
         }
     }
+    let budget_mb: Option<u64> = env::var("OCELLUS_MEMORY_BUDGET_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            crate::util::cgroup_memory_limit_bytes().map(|limit| {
+                limit.saturating_sub(
+                    crate::util::cgroup_memory_current_bytes().unwrap_or(0),
+                ) / (1024 * 1024)
+            })
+        });
+    if let Some(mb) = budget_mb {
+        if mb < 400 {
+            args.retain(|a| !a.starts_with("--js-flags"));
+            let js = (mb / 2).clamp(32, 128);
+            args.push(format!("--js-flags=--max-old-space-size={js}"));
+            args.push("--process-per-site".to_string());
+        }
+    }
     args.push("about:blank".to_string());
 
     let mut cmd = Command::new(&binary);

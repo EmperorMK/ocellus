@@ -185,7 +185,24 @@ fn handle_rpc(holder: &mut BrowserHolder, raw: &str) -> (i32, String, String, bo
         };
     }
 
-    match execute_command_with_driver(holder, &args, cwd.as_deref()) {
+    let sampler = holder
+        .chrome
+        .as_ref()
+        .map(|c| c.pid)
+        .map(|pid| {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let peak = std::sync::Arc::new(AtomicU64::new(0));
+            let (s2, p2) = (stop.clone(), peak.clone());
+            let t = thread::spawn(move || {
+                while !s2.load(Ordering::Relaxed) {
+                    p2.fetch_max(crate::util::tree_rss_kb(pid), Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(100));
+                }
+            });
+            (stop, peak, t)
+        });
+    let result = match execute_command_with_driver(holder, &args, cwd.as_deref()) {
         Ok(out) => (0, out, String::new(), false),
         Err(e) => {
             if e.contains("browser connection closed") || e.contains("browser io error") {
@@ -193,7 +210,17 @@ fn handle_rpc(holder: &mut BrowserHolder, raw: &str) -> (i32, String, String, bo
             }
             (1, String::new(), e, false)
         }
+    };
+    if let Some((stop, peak, t)) = sampler {
+        use std::sync::atomic::Ordering;
+        stop.store(true, Ordering::Relaxed);
+        let _ = t.join();
+        crate::util::log_browser_rss(
+            args.first().map(|s| s.as_str()).unwrap_or("?"),
+            peak.load(Ordering::Relaxed),
+        );
     }
+    result
 }
 
 pub fn send_to_daemon(args: &[String], cwd: Option<&str>) -> Result<(i32, String, String), String> {
@@ -206,6 +233,17 @@ pub fn send_to_daemon(args: &[String], cwd: Option<&str>) -> Result<(i32, String
             connect_with_retry(&sock_path)?
         }
     };
+    let default_secs: u64 = if args.first().map(|s| s.as_str()) == Some("status") {
+        15
+    } else {
+        120
+    };
+    let timeout_secs: u64 = std::env::var("OCELLUS_DAEMON_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(default_secs);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout_secs)));
     let req = Json::obj(vec![
         (
             "args",
@@ -230,9 +268,18 @@ pub fn send_to_daemon(args: &[String], cwd: Option<&str>) -> Result<(i32, String
 
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .map_err(|e| format!("read daemon response: {e}"))?;
+    if let Err(e) = reader.read_line(&mut resp_line) {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            return Err(format!(
+                "ocellus: daemon did not answer within {timeout_secs}s (page busy or renderer wedged; {}). retry, or `ocellus close` to kill the browser",
+                crate::util::cgroup_mem_line()
+            ));
+        }
+        return Err(format!("read daemon response: {e}"));
+    }
     let resp = json::parse(resp_line.trim())
         .map_err(|e| format!("parse daemon response: {e}"))?;
     let exit_code = resp.get("exit").and_then(|v| v.as_i64()).unwrap_or(1) as i32;

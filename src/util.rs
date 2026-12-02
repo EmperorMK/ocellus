@@ -380,3 +380,116 @@ mod tests {
         assert_eq!(base64_decode(&base64_encode(b"ocellus")).unwrap(), b"ocellus");
     }
 }
+
+pub fn cgroup_memory_limit_bytes() -> Option<u64> {
+    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        let t = s.trim();
+        if t != "max" {
+            if let Ok(v) = t.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        if let Ok(v) = s.trim().parse::<u64>() {
+            if v < (1u64 << 60) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn cgroup_memory_current_bytes() -> Option<u64> {
+    for p in ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"] {
+        if let Ok(s) = std::fs::read_to_string(p) {
+            if let Ok(v) = s.trim().parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn cgroup_mem_line() -> String {
+    match (cgroup_memory_limit_bytes(), cgroup_memory_current_bytes()) {
+        (Some(l), Some(c)) => format!("mem {}/{} MB", c / (1024 * 1024), l / (1024 * 1024)),
+        (Some(l), None) => format!("mem ?/{} MB", l / (1024 * 1024)),
+        _ => "cgroup memory limit unknown".to_string(),
+    }
+}
+
+fn rss_kb_of(pid: i32) -> u64 {
+    match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(s) => {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    return rest
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            0
+        }
+        Err(_) => 0,
+    }
+}
+
+pub fn tree_rss_kb(root: i32) -> u64 {
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    let mut rss: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
+    if let Ok(dir) = std::fs::read_dir("/proc") {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let pid: i32 = match name.parse() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let after = match stat.rfind(')') {
+                Some(i) => &stat[i + 1..],
+                None => continue,
+            };
+            let mut it = after.split_whitespace();
+            let _state = it.next();
+            let ppid: i32 = match it.next().and_then(|s| s.parse().ok()) {
+                Some(p) => p,
+                None => continue,
+            };
+            let k = rss_kb_of(pid);
+            children.entry(ppid).or_default().push(pid);
+            rss.insert(pid, k);
+        }
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(p) = stack.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        total += rss.get(&p).copied().unwrap_or(0);
+        if let Some(cs) = children.get(&p) {
+            stack.extend(cs.iter().copied());
+        }
+    }
+    total
+}
+
+pub fn log_browser_rss(action: &str, kb: u64) {
+    if kb == 0 {
+        return;
+    }
+    let line = format!("t={} action={action} rss_kb={kb}\n", now_unix_secs());
+    let path = data_dir().join("browser.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}

@@ -95,6 +95,7 @@ pub struct CdpDriver {
     net_seq: u64,
     net_log: VecDeque<NetEntry>,
     file_choosers: VecDeque<FileChooserEv>,
+    console_log: VecDeque<String>,
     pub viewport: Viewport,
     viewport_applied: bool,
     last_snapshot: Option<SnapshotCache>,
@@ -118,6 +119,7 @@ impl CdpDriver {
             net_seq: 0,
             net_log: VecDeque::with_capacity(32),
             file_choosers: VecDeque::new(),
+            console_log: VecDeque::with_capacity(16),
             viewport: Viewport::default(),
             viewport_applied: false,
             last_snapshot: None,
@@ -317,6 +319,50 @@ impl CdpDriver {
                     }
                 }
             }
+            "Runtime.consoleAPICalled" => {
+                let level = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if level == "error" || level == "warning" {
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(args) = params.get("args").and_then(|v| v.as_arr()) {
+                        for a in args.iter().take(3) {
+                            let t = a
+                                .get("value")
+                                .or_else(|| a.get("description"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !t.is_empty() {
+                                parts.push(t.chars().take(200).collect());
+                            }
+                        }
+                    }
+                    let line = format!("console.{level}: {}", parts.join(" "));
+                    if self.console_log.len() >= 100 {
+                        self.console_log.pop_front();
+                    }
+                    self.console_log.push_back(line);
+                }
+            }
+            "Log.entryAdded" => {
+                let level = params
+                    .get_path(&["entry", "level"])
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if level == "error" {
+                    let src = params
+                        .get_path(&["entry", "source"])
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let text = params
+                        .get_path(&["entry", "text"])
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let line = format!("log[{src}]: {}", text.chars().take(200).collect::<String>());
+                    if self.console_log.len() >= 100 {
+                        self.console_log.pop_front();
+                    }
+                    self.console_log.push_back(line);
+                }
+            }
             "Page.fileChooserOpened" => {
                 let backend_node_id = params.get("backendNodeId").and_then(|v| v.as_i64());
                 self.file_choosers.push_back(FileChooserEv { backend_node_id });
@@ -404,6 +450,8 @@ impl CdpDriver {
         }
         self.call("Page.enable", Json::Obj(vec![]))?;
         self.call("Network.enable", Json::Obj(vec![]))?;
+        let _ = self.call("Runtime.enable", Json::Obj(vec![]));
+        let _ = self.call("Log.enable", Json::Obj(vec![]));
         self.domains_enabled = true;
         Ok(())
     }
@@ -886,6 +934,42 @@ impl CdpDriver {
         Ok(out.trim_end().to_string())
     }
 
+    pub fn console_dump(&mut self) -> Result<String, String> {
+        self.pump_events(Duration::from_millis(10));
+        if self.console_log.is_empty() {
+            return Ok("no console errors or warnings captured".to_string());
+        }
+        let mut out = String::new();
+        for line in self.console_log.iter() {
+            out.push_str(line);
+            out.push('\n');
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    pub fn net_dump(&mut self) -> Result<String, String> {
+        self.pump_events(Duration::from_millis(10));
+        let mut out = String::new();
+        for e in self.net_log.iter() {
+            let status = if e.failed {
+                format!("FAILED({})", e.error_text)
+            } else if e.done {
+                e.status.to_string()
+            } else {
+                "pending".to_string()
+            };
+            out.push_str(&format!("{} {} {} {}\n", e.seq, e.method, status, e.url));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    pub fn settle(&mut self, wait_ms: u64) {
+        if wait_ms > 0 {
+            thread::sleep(Duration::from_millis(wait_ms));
+        }
+        self.pump_events(Duration::from_millis(10));
+    }
+
     pub fn resolve_js_expr(target: &str) -> String {
         let t = target.trim();
         if let Some(num) = t.strip_prefix('@') {
@@ -895,8 +979,58 @@ impl CdpDriver {
                 );
             }
         }
+        if let Some(txt) = t.strip_prefix("text=") {
+            return Self::text_match_expr("*", txt);
+        }
+        if let Some((tag, txt)) = Self::parse_contains_pseudo(t) {
+            return Self::text_match_expr(tag, &txt);
+        }
         format!("document.querySelector({})", quote_js(t))
     }
+
+fn parse_contains_pseudo(t: &str) -> Option<(&str, String)> {
+    for marker in [":has-text(", ":contains("] {
+        if let Some(pos) = t.find(marker) {
+            let tag = t[..pos].trim();
+            let tag = if tag.is_empty() { "*" } else { tag };
+            let rest = &t[pos + marker.len()..];
+            let close = rest.rfind(')')?;
+            let inner = rest[..close].trim();
+            let inner = inner.trim_matches(|c| c == '"' || c == '\'');
+            if inner.is_empty() {
+                return None;
+            }
+            return Some((tag, inner.to_string()));
+        }
+    }
+    None
+}
+
+fn text_match_expr(tag: &str, want: &str) -> String {
+    format!(
+        r#"(()=>{{
+  const tag={tag}, want={want}, wl=want.toLowerCase();
+  let best=null, bestScore=Infinity;
+  for(const el of document.querySelectorAll(tag)){{
+    const tn=el.tagName.toLowerCase();
+    if(tn==='script'||tn==='style'||tn==='noscript') continue;
+    let cs;
+    try{{cs=getComputedStyle(el);}}catch(e){{continue;}}
+    if(cs.display==='none'||cs.visibility==='hidden'||cs.opacity==='0') continue;
+    const r=el.getBoundingClientRect();
+    if(r.width<=0||r.height<=0) continue;
+    const txt=(el.innerText||el.textContent||'').trim();
+    if(!txt.toLowerCase().includes(wl)) continue;
+    const exact=txt.toLowerCase()===wl?0:1;
+    const score=exact*10000+el.children.length;
+    if(score<bestScore){{best=el;bestScore=score;}}
+  }}
+  return best;
+}})()"#,
+        tag = quote_js(tag),
+        want = quote_js(want)
+    )
+}
 
     fn re_stamp_refs(&mut self) {
         let _ = self.eval_js(
@@ -1003,6 +1137,7 @@ impl CdpDriver {
             .unwrap_or("")
             .to_string();
         let before_parts = self.read_live_status_parts();
+        let before_alerts = self.collect_alerts();
         let note = self.run_with_ref_retry(target, |drv, tgt| drv.click_once(tgt, human, force))?;
         if wait_ms > 0 {
             thread::sleep(Duration::from_millis(wait_ms));
@@ -1016,6 +1151,26 @@ impl CdpDriver {
             .unwrap_or_default();
         let after_parts = self.read_live_status_parts();
         let diff_ui = diff_status_parts(&before_parts, &after_parts);
+        let new_alerts: Vec<String> = self
+            .collect_alerts()
+            .into_iter()
+            .filter(|a| !before_alerts.contains(a))
+            .collect();
+        if env_true("OCELLUS_JSON") {
+            return Ok(Json::obj(vec![
+                ("ok", Json::Bool(true)),
+                ("action", Json::Str("click".into())),
+                ("target", Json::Str(target.to_string())),
+                ("note", Json::Str(note.clone())),
+                ("url", Json::Str(after_url.clone())),
+                (
+                    "alerts",
+                    Json::Arr(new_alerts.iter().cloned().map(Json::Str).collect()),
+                ),
+                ("ui", Json::Str(diff_ui.clone())),
+            ])
+            .to_compact());
+        }
         let mut out = format!("ok click {target}");
         if note != "clicked" {
             out.push_str(&format!(" ({note})"));
@@ -1026,7 +1181,25 @@ impl CdpDriver {
         if !diff_ui.is_empty() {
             out.push_str(&format!(" | ui={diff_ui:?}"));
         }
+        if !new_alerts.is_empty() {
+            out.push_str(&format!(" | alert={}", new_alerts.join(" ;; ")));
+        }
         Ok(out)
+    }
+
+    fn collect_alerts(&mut self) -> Vec<String> {
+        self.eval_js(
+            r#"(()=>{const sels='[role=alert],[role=status],dialog[open],.toast,.Toast,.notification,.alert,.notyf__toast';const out=[];for(const el of document.querySelectorAll(sels)){const r=el.getBoundingClientRect(),cs=getComputedStyle(el);if(r.width<=0||cs.display==='none'||cs.visibility==='hidden')continue;const t=(el.innerText||'').trim().replace(/\s+/g,' ').slice(0,160);if(t&&!out.includes(t))out.push(t);if(out.length>=3)break;}return out;})()"#,
+        )
+        .ok()
+        .and_then(|v| {
+            v.as_arr().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
     }
 
     fn click_once(&mut self, target: &str, human: bool, force: bool) -> Result<String, String> {
@@ -1170,9 +1343,20 @@ impl CdpDriver {
         let t = target.to_string();
         let txt = text.to_string();
         let base = base_dir.map(|s| s.to_string());
-        self.run_with_ref_retry(&t, |drv, tgt| {
+        let out = self.run_with_ref_retry(&t, |drv, tgt| {
             drv.type_once(tgt, &txt, submit, human, base.as_deref())
-        })
+        })?;
+        if env_true("OCELLUS_JSON") {
+            return Ok(Json::obj(vec![
+                ("ok", Json::Bool(true)),
+                ("action", Json::Str("type".into())),
+                ("target", Json::Str(t.clone())),
+                ("chars", Json::Num(text.chars().count() as f64)),
+                ("submit", Json::Bool(submit)),
+            ])
+            .to_compact());
+        }
+        Ok(out)
     }
 
     fn type_once(
@@ -1186,15 +1370,38 @@ impl CdpDriver {
         let expr = Self::resolve_js_expr(target);
         let probe = self.eval_js(&format!(
             r#"(()=>{{
-  const el={expr};
+  let el={expr};
   if(!el) return {{found:false}};
   const tag=el.tagName.toLowerCase();
   const type=tag==='input'?(el.type||'text').toLowerCase():'';
   if(tag==='input'&&type==='file') return {{found:true,file:true,editable:true}};
   const typable=tag==='textarea'||tag==='input'||el.isContentEditable;
   if(!typable) return {{found:true,tag:tag,type:type,editable:false}};
+  let vis=false;
+  try{{
+    const r=el.getBoundingClientRect(), cs=getComputedStyle(el);
+    vis=r.width>0&&r.height>0&&cs.display!=='none'&&cs.visibility!=='hidden'&&cs.opacity!=='0';
+  }}catch(e){{vis=true;}}
+  let twin=false;
+  if(!vis&&(el.id||el.name)){{
+    const eid=el.id?window.CSS.escape(el.id):'';
+    const ename=el.name?window.CSS.escape(el.name):'';
+    const sel2=eid?('input#'+eid+',textarea#'+eid):('input[name="'+ename+'"],textarea[name="'+ename+'"]');
+    for(const fr of document.querySelectorAll('iframe')){{
+      try{{
+        const d=fr.contentDocument; if(!d) continue;
+        const c=d.querySelector(sel2); if(!c) continue;
+        const tr=c.getBoundingClientRect(), tcs=getComputedStyle(c);
+        if(tr.width>0&&tr.height>0&&tcs.display!=='none'&&tcs.visibility!=='hidden'){{
+          window.__ocellusTwin=c; el=c; twin=true; break;
+        }}
+      }}catch(e){{}}
+    }}
+  }}
+  if(!vis&&!twin) return {{found:true,tag:tag,type:type,editable:true,hidden:true,focused:false}};
   el.focus();
-  return {{found:true,tag:tag,type:type,editable:true,focused:document.activeElement===el}};
+  const focused=twin?true:(document.activeElement===el);
+  return {{found:true,tag:tag,type:type,editable:true,twin:twin,focused:focused}};
 }})()"#
         ))?;
         if !probe.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1214,6 +1421,16 @@ impl CdpDriver {
             }
             return self.upload(Some(target), &files, 0, 3000, None);
         }
+        if probe.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(format!(
+                "type into {target:?}: element is hidden and no visible twin input was found in child frames; snapshot again and target the visible field"
+            ));
+        }
+        let expr = if probe.get("twin").and_then(|v| v.as_bool()).unwrap_or(false) {
+            "window.__ocellusTwin".to_string()
+        } else {
+            expr
+        };
         if !probe.get("editable").and_then(|v| v.as_bool()).unwrap_or(false) {
             let tag = probe.get("tag").and_then(|v| v.as_str()).unwrap_or("element");
             return Err(format!("type into {target:?}: <{tag}> is not editable"));
@@ -1225,7 +1442,7 @@ impl CdpDriver {
         if !text.is_empty() {
             if human || env_true("OCELLUS_HUMAN") {
                 self.eval_js(&format!(
-                    "(()=>{{const el={expr};el.focus();document.execCommand('selectAll',false,null);document.execCommand('delete',false,null);return true;}})()"
+                    "(()=>{{const el={expr};el.focus();if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'){{el.value='';}}else{{document.execCommand('selectAll',false,null);document.execCommand('delete',false,null);}}return true;}})()"
                 ))?;
                 for ch in text.chars() {
                     let body = if ch == '\n' { "\r".to_string() } else { ch.to_string() };
@@ -1828,6 +2045,14 @@ impl CdpDriver {
         let _ = self.eval_js(&format!(
             "(()=>{{const el={expr};if(!el)return false;['mouseover','mouseenter','mousemove'].forEach(k=>el.dispatchEvent(new MouseEvent(k,{{bubbles:k!=='mouseenter',cancelable:true,view:window}})));return true;}})()"
         ));
+        if env_true("OCELLUS_JSON") {
+            return Ok(Json::obj(vec![
+                ("ok", Json::Bool(true)),
+                ("action", Json::Str("hover".into())),
+                ("target", Json::Str(target.to_string())),
+            ])
+            .to_compact());
+        }
         Ok(format!("ok hover {target}"))
     }
 
@@ -1872,6 +2097,16 @@ impl CdpDriver {
                 return Err(format!("select {t:?}: no option matched {val:?}"));
             }
             let lbl = res.get("label").and_then(|v| v.as_str()).unwrap_or(&val);
+            if env_true("OCELLUS_JSON") {
+                return Ok(Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("action", Json::Str("select".into())),
+                    ("target", Json::Str(t.to_string())),
+                    ("value", Json::Str(val.clone())),
+                    ("label", Json::Str(lbl.to_string())),
+                ])
+                .to_compact());
+            }
             Ok(format!("ok select {lbl}"))
         })
     }
@@ -1908,6 +2143,14 @@ impl CdpDriver {
             }
         }
         self.press_key_raw(key, code, vk, txt)?;
+        if env_true("OCELLUS_JSON") {
+            return Ok(Json::obj(vec![
+                ("ok", Json::Bool(true)),
+                ("action", Json::Str("press".into())),
+                ("key", Json::Str(key.to_string())),
+            ])
+            .to_compact());
+        }
         Ok(format!("ok press {key}"))
     }
 
@@ -2227,6 +2470,7 @@ impl CdpDriver {
         let frames = json::parse(&frames_json)?;
         let arr = frames.as_arr().ok_or("no frames")?;
         let spec = frame_spec.trim();
+        let spec = spec.strip_prefix('#').unwrap_or(spec);
         let chosen = if spec.is_empty() || spec.eq_ignore_ascii_case("main") || spec == "0" {
             arr.first()
         } else if let Ok(idx) = spec.parse::<usize>() {

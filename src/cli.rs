@@ -22,7 +22,7 @@ const KNOWN_ACTIONS: &[&str] = &[
     "open", "snapshot", "text", "html", "click", "type", "upload", "verify", "download",
     "reload", "back", "forward", "scroll", "hover", "select", "press", "wait", "extract",
     "clickat", "locate", "frame", "auth", "login", "eval", "shot", "viewport", "flow", "batch",
-    "status", "close", "version", "help",
+    "console", "net", "status", "close", "version", "help",
 ];
 
 pub fn usage() -> &'static str {
@@ -45,9 +45,10 @@ Forms, Navigation, Inspection:
   wait <@ref|sel> [--timeout ms] [--hidden]
   back | forward | reload [--fresh]
   extract [--links|--tables] [--csv|--md|--json]
-  frame list | --frame <name|idx|url> <click|type|select|upload|text|html|eval> ...
+  frame list | --frame <name|#idx|url> <click|type|select|upload|text|html|eval> ...
   eval [--pretty] <js>             shot [path] [--full] [--selector s]
   clickat <x> <y>                  locate <x> <y>
+  console                          net (recent fetch/XHR requests)
   viewport [<WxH>] [--mobile|--desktop] [--dpr d]
   auth <add|list|remove> ...       login [url] [--user u --pass p]
   status | close | version
@@ -245,6 +246,9 @@ pub fn execute_command_with_driver(
     }
     let action = args[0].trim().to_ascii_lowercase();
     let rest = &args[1..];
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(action_help(&action));
+    }
 
     match action.as_str() {
         "help" | "-h" | "--help" => return Ok(usage().to_string()),
@@ -339,22 +343,31 @@ pub fn execute_command_with_driver(
             drv.html(pos.first().map(|s| s.as_str()), flags.has("raw"), max_chars)
         }
         "click" => {
-            let (pos, flags) = split_flags(rest, &["human", "force"], &["wait"])?;
+            let (pos, flags) = split_flags(rest, &["human", "force", "json"], &["wait"])?;
             if pos.len() != 1 {
                 return Err("click requires one @ref or CSS selector".to_string());
             }
             let wait_ms = flags.int_val("wait")?.max(0) as u64;
+            if flags.has("json") {
+                std::env::set_var("OCELLUS_JSON", "1");
+            }
             let drv = holder.ensure_driver()?;
             drv.click(&pos[0], flags.has("human"), flags.has("force"), wait_ms)
         }
         "type" => {
-            let (pos, flags) = split_flags(rest, &["submit", "human"], &[])?;
+            let (pos, flags) = split_flags(rest, &["submit", "human", "json"], &["wait"])?;
             if pos.len() < 2 {
                 return Err("type requires an @ref/selector and text".to_string());
             }
             let txt = pos[1..].join(" ");
+            if flags.has("json") {
+                std::env::set_var("OCELLUS_JSON", "1");
+            }
+            let wait_ms = flags.int_val("wait")?.max(0) as u64;
             let drv = holder.ensure_driver()?;
-            drv.type_text(&pos[0], &txt, flags.has("submit"), flags.has("human"), cwd)
+            let out = drv.type_text(&pos[0], &txt, flags.has("submit"), flags.has("human"), cwd);
+            drv.settle(wait_ms);
+            out
         }
         "upload" => cmd_upload(holder, rest, cwd),
         "verify" => {
@@ -417,29 +430,55 @@ pub fn execute_command_with_driver(
             drv.scroll(&pos[0], amt)
         }
         "hover" => {
-            let (pos, flags) = split_flags(rest, &["human"], &[])?;
+            let (pos, flags) = split_flags(rest, &["human", "json"], &["wait"])?;
             if pos.len() != 1 {
                 return Err("hover requires one @ref or CSS selector".to_string());
             }
+            if flags.has("json") {
+                std::env::set_var("OCELLUS_JSON", "1");
+            }
+            let wait_ms = flags.int_val("wait")?.max(0) as u64;
             let drv = holder.ensure_driver()?;
-            drv.hover(&pos[0], flags.has("human"))
+            let out = drv.hover(&pos[0], flags.has("human"));
+            drv.settle(wait_ms);
+            out
         }
         "select" => {
-            let (pos, _) = split_flags(rest, &[], &[])?;
+            let (pos, flags) = split_flags(rest, &["json"], &["wait"])?;
             if pos.len() < 2 {
                 return Err("select requires <@ref|selector> <value>".to_string());
             }
             let val = pos[1..].join(" ");
+            if flags.has("json") {
+                std::env::set_var("OCELLUS_JSON", "1");
+            }
+            let wait_ms = flags.int_val("wait")?.max(0) as u64;
             let drv = holder.ensure_driver()?;
-            drv.select_option(&pos[0], &val)
+            let out = drv.select_option(&pos[0], &val);
+            drv.settle(wait_ms);
+            out
         }
         "press" => {
-            let (pos, flags) = split_flags(rest, &[], &["to"])?;
+            let (pos, flags) = split_flags(rest, &["json"], &["to", "wait"])?;
             if pos.len() != 1 {
                 return Err("press requires a key name".to_string());
             }
+            if flags.has("json") {
+                std::env::set_var("OCELLUS_JSON", "1");
+            }
+            let wait_ms = flags.int_val("wait")?.max(0) as u64;
             let drv = holder.ensure_driver()?;
-            drv.press(&pos[0], flags.val("to"))
+            let out = drv.press(&pos[0], flags.val("to"));
+            drv.settle(wait_ms);
+            out
+        }
+        "console" => {
+            let drv = holder.ensure_driver()?;
+            drv.console_dump()
+        }
+        "net" => {
+            let drv = holder.ensure_driver()?;
+            drv.net_dump()
         }
         "wait" => {
             let (pos, flags) = split_flags(rest, &["hidden"], &["timeout"])?;
@@ -960,4 +999,33 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[1], vec!["verify", "text", "ok"]);
     }
+}
+
+fn action_help(action: &str) -> String {
+    let help = match action {
+        "open" => "open <url> [--fresh]  opens the browser/page; OCELLUS_HEADED=1 for headed, OCELLUS_MEMORY_BUDGET_MB to cap memory",
+        "snapshot" => "snapshot [--max n] [--text-max n] [--selector s] [--diff] [--full] [--json]  interactive refs (@n) plus page text; refs go stale after re-renders",
+        "click" => "click <@ref|sel|text=X|sel:contains(\"txt\")> [--wait ms] [--force] [--json]  fails on stale/obscured/out-of-viewport targets unless --force",
+        "type" => "type <@ref|sel> <text> [--submit] [--wait ms] [--json]  hidden inputs auto-route to a visible twin in a child frame",
+        "press" => "press <key> [--to sel] [--wait ms] [--json]  keys: enter,tab,esc,arrows,pageup,pagedown,home,end,backspace,delete,space",
+        "select" => "select <@ref|sel> <value> [--wait ms] [--json]  matches option value or visible text, exact first then prefix",
+        "hover" => "hover <@ref|sel> [--wait ms] [--human] [--json]",
+        "wait" => "wait <@ref|sel> [--timeout ms] [--hidden]  blocks until the element is visible (or hidden/gone)",
+        "verify" => "verify <text|selector|url|file|status> <expected> [--timeout ms] [--not]",
+        "text" => "text [@ref|sel] [--max n]  visible text of page or element",
+        "html" => "html [@ref|sel] [--max n]  outerHTML of element",
+        "eval" => "eval [--pretty] <js>  runs JS in the page and returns the result",
+        "shot" => "shot [path] [--full] [--selector s]",
+        "upload" => "upload <@ref|sel> <file...>  works on hidden file inputs, labels and dropzones",
+        "download" => "download [@ref|sel|--url u] [--path dir]",
+        "scroll" => "scroll <down|up|top|bottom|@ref|sel> [--amount n]",
+        "frame" => "frame list | --frame <name|#idx|url-substring> <click|type|select|upload|text|html|eval> ...  #idx = positional child frame",
+        "console" => "console  page console errors and warnings captured since the browser opened",
+        "net" => "net  recent fetch/XHR requests with status or failure reason",
+        "status" => "status  browser + page summary line",
+        "close" => "close  kills the browser",
+        "flow" => "flow <\"cmd; cmd; ...\"> or a JSON array  runs several actions in one call",
+        _ => return usage().to_string(),
+    };
+    format!("{help}\nrun `ocellus help` for the full usage")
 }
