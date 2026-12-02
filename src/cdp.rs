@@ -719,6 +719,13 @@ impl CdpDriver {
   const navItems = [];
   const controlTexts = new Set();
   let n = 0;
+  function ident(el) {{
+    const parts = [el.tagName.toLowerCase(), el.id || '', el.name || '', el.getAttribute('aria-label') || '', el.getAttribute('placeholder') || '', (el.textContent || '').trim().slice(0, 40)];
+    const s = parts.join('|');
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < s.length; i++) {{ h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }}
+    return h.toString(16).padStart(8, '0');
+  }}
   for (const el of candidates) {{
     const tag = el.tagName.toLowerCase();
     const itype = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
@@ -726,10 +733,12 @@ impl CdpDriver {
     const rect = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
     const visible = rect.width > 0 && rect.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
-    if (!visible && !(tag === 'input' && itype === 'file')) continue;
+    const hiddenTypable = !visible && (tag === 'input' || tag === 'textarea') && itype !== 'hidden' && itype !== 'file';
+    if (!visible && !(tag === 'input' && itype === 'file') && !hiddenTypable) continue;
     n += 1;
     el.setAttribute('data-ocellus-ref', String(n));
     window.__ocellusRefs[n] = el;
+    el.setAttribute('data-ocellus-id', ident(el));
     let label = '';
     if (tag === 'select') {{
       label = (el.getAttribute('aria-label') || el.name || '').trim().slice(0, 32);
@@ -743,6 +752,7 @@ impl CdpDriver {
     let kind = el.getAttribute('role') || (tag === 'button' ? 'btn' : tag === 'select' ? 'sel' : (itype === 'file' ? 'file' : (itype && itype !== 'text' ? 'in[' + itype + ']' : (tag === 'input' ? 'in' : tag))));
     if (el.id) kind += '#' + el.id;
     else if (el.name && tag !== 'select') kind += '[name=' + el.name + ']';
+    kind += '~' + el.getAttribute('data-ocellus-id');
     let meta = '';
     if (tag === 'input' && itype !== 'password' && itype !== 'file' && el.value) meta += '=' + el.value.slice(0, 28);
     if (tag === 'select' && el.selectedIndex >= 0 && el.options[el.selectedIndex]) meta += '=' + el.options[el.selectedIndex].text.trim().slice(0, 24);
@@ -979,6 +989,12 @@ impl CdpDriver {
                 );
             }
         }
+        if let Some(h) = t.strip_prefix('~') {
+            let h = h.trim();
+            if !h.is_empty() && h.len() <= 16 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return format!("document.querySelector('[data-ocellus-id=\"{h}\"]')");
+            }
+        }
         if let Some(txt) = t.strip_prefix("text=") {
             return Self::text_match_expr("*", txt);
         }
@@ -1039,6 +1055,7 @@ fn text_match_expr(tag: &str, want: &str) -> String {
   document.querySelectorAll('[data-ocellus-ref]').forEach(e=>e.removeAttribute('data-ocellus-ref'));
   const sel='a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[contenteditable="true"]';
   const seen=new Set(); const els=[];
+  function ident(el){const parts=[el.tagName.toLowerCase(),el.id||'',el.name||'',el.getAttribute('aria-label')||'',el.getAttribute('placeholder')||'',(el.textContent||'').trim().slice(0,40)];const s=parts.join('|');let h=2166136261>>>0;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)>>>0;}return h.toString(16).padStart(8,'0');}
   function collect(r){if(!r||!r.querySelectorAll)return;for(const e of r.querySelectorAll(sel)){if(!seen.has(e)){seen.add(e);els.push(e);}}for(const e of r.querySelectorAll('*')){if(e.shadowRoot)collect(e.shadowRoot);}}
   collect(document);
   let n=0;
@@ -1049,6 +1066,7 @@ fn text_match_expr(tag: &str, want: &str) -> String {
     const vis=r.width>0&&r.height>0&&cs.display!=='none'&&cs.visibility!=='hidden'&&cs.opacity!=='0';
     if(!vis&&!(tag==='input'&&it==='file'))continue;
     n++; el.setAttribute('data-ocellus-ref',String(n)); window.__ocellusRefs[n]=el;
+    el.setAttribute('data-ocellus-id',ident(el));
     if(n>=120)break;
   }
   return n;

@@ -1004,9 +1004,9 @@ mod tests {
 fn action_help(action: &str) -> String {
     let help = match action {
         "open" => "open <url> [--fresh]  opens the browser/page; OCELLUS_HEADED=1 for headed, OCELLUS_MEMORY_BUDGET_MB to cap memory",
-        "snapshot" => "snapshot [--max n] [--text-max n] [--selector s] [--diff] [--full] [--json]  interactive refs (@n) plus page text; refs go stale after re-renders",
-        "click" => "click <@ref|sel|text=X|sel:contains(\"txt\")> [--wait ms] [--force] [--json]  fails on stale/obscured/out-of-viewport targets unless --force",
-        "type" => "type <@ref|sel> <text> [--submit] [--wait ms] [--json]  hidden inputs auto-route to a visible twin in a child frame",
+        "snapshot" => "snapshot [--max n] [--text-max n] [--selector s] [--diff] [--full] [--json]  interactive refs (@n) plus page text; every item carries a stable ~id you can target across re-renders; hidden text fields are listed with (hid)",
+        "click" => "click <@ref|~id|sel|text=X|sel:contains(\"txt\")> [--wait ms] [--force] [--json]  fails on stale/obscured/out-of-viewport targets unless --force; ~id is the stable identity shown on every snapshot line",
+        "type" => "type <@ref|~id|sel> <text> [--submit] [--wait ms] [--json]  hidden inputs auto-route to a visible twin in a child frame",
         "press" => "press <key> [--to sel] [--wait ms] [--json]  keys: enter,tab,esc,arrows,pageup,pagedown,home,end,backspace,delete,space",
         "select" => "select <@ref|sel> <value> [--wait ms] [--json]  matches option value or visible text, exact first then prefix",
         "hover" => "hover <@ref|sel> [--wait ms] [--human] [--json]",

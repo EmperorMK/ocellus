@@ -191,3 +191,16 @@ ocellus status
 # 3. End-to-end localhost smoke test (if a local server or HTML file exists)
 ocellus flow 'open http://127.0.0.1:8080/ --allow-local ; snapshot ; close'
 ```
+
+## Runtime dependencies (Linux)
+
+The `open` action runs a one-shot preflight before launch:
+
+- `curl` and `unzip` must be on PATH (they fetch the browser on first run).
+  Missing? `apt-get install -y curl unzip`
+- The browser binary's shared libraries are checked with `ldd` before launch.
+  Missing libraries print the exact apt line to run:
+  `apt-get install -y libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2`
+  (or your distro's equivalent), or set `OCELLUS_BROWSER` to another binary.
+- The download cache lives under `OCELLUS_HOME` (`~/.cache/ocellus`), never `/tmp`,
+  so the fetched browser survives reboots.
