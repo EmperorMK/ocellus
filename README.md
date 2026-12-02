@@ -12,6 +12,23 @@
 
 ---
 
+## What Is Ocellus?
+
+**Ocellus** is a standalone, single-binary (`953 KB` static Rust) browser automation CLI and persistent Unix-socket daemon that drives a real Chromium / `chrome-headless-shell` instance directly over the **Chrome DevTools Protocol (CDP)**—with no Node.js runtime, Python wrapper, Playwright server, or browser extension required.
+
+Instead of treating browser control like a heavy test framework, Ocellus exposes a compact, shell-first command set (`open`, `snapshot`, `click`, `type`, `upload`, `verify`, `flow`, `extract`, `download`, `frame`, `eval`, `shot`, `auth`) backed by a warm background daemon (`ocellus __daemon`). Every command executes in milliseconds against the live browser session and prints dense, deterministic, agent-friendly output.
+
+### Purpose: Why Ocellus Exists
+
+1. **Give AI Agents a Native Browser Without Blowing the Context Window**
+   Long-horizon coding and research agents degrade rapidly when browser tools dump raw HTML, full accessibility trees, or repetitive navigation chrome on every step. Ocellus compacts pages into numbered interactive handles (`@1`, `@2`, ...), one-line navigation summaries, header-only table previews, and `--diff` deltas—cutting per-turn token usage dramatically while preserving everything needed to act.
+2. **Eliminate Multi-Turn Friction & Silent Workflow Stalls**
+   Real web apps rely on hidden `<input type="file">` elements, custom upload buttons/dropzones, dynamically injected inputs, Shadow DOM, iframes, and React/Vue controlled forms. Ocellus handles these patterns natively and lets agents verify real outcomes (`POST`/`PUT`/`PATCH` status, DOM state, changed `[role="status"]`/`[aria-live]` banners, `verify ...`) or chain entire sequences into a single `flow` call.
+3. **Run Fast, Lean, and Safe in Any Shell or Container**
+   By pairing a single-threaded `poll()` Rust daemon (`~2.7 MB` RSS) with lean single-renderer Chromium flags (`~124 MB` Chrome RSS) and built-in SSRF/private-network guards (`netguard`, opt-in `--allow-local`), Ocellus fits comfortably inside constrained CI runners, sandboxes, and multi-agent environments without draining memory or startup budgets.
+
+---
+
 ## Executive Summary: `v0.1.4` (Go) vs `v0.2.0` (Rust)
 
 | Metric | `v0.1.4` (Go) | `v0.2.0` (Rust Static `musl`) | Improvement |
