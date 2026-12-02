@@ -1,0 +1,153 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="Ocellus logo" width="640">
+</p>
+
+# Ocellus (Rust Edition)
+
+**Ocellus** drives a real Chromium browser over the Chrome DevTools Protocol (CDP) from the shell—built specifically for AI agents and automation scripts that need fast, deterministic browser control with minimal context-window overhead.
+
+`ocellus-rust` (`v0.2.0`) is a complete pure-Rust rewrite (zero external crates) of the original Go implementation (`v0.1.4`), solving critical agent blockers around file uploads, verification, latency, memory footprint, and token efficiency.
+
+---
+
+## Executive Summary: `v0.1.4` (Go) vs `v0.2.0` (Rust)
+
+| Metric | `v0.1.4` (Go) | `v0.2.0` (Rust Static `musl`) | Improvement |
+| --- | --- | --- | --- |
+| **Cold Launch + Open** | `13,047 ms` | `344 ms` | **37.93x faster** |
+| **Warm Step-by-Step Flow** | `2,864 ms` | `213 ms` | **13.45x faster** |
+| **Warm Batch `flow` Mode** | `2,864 ms` | `169 ms` (cold E2E: `479 ms`) | **16.95x faster** |
+| **Helper / Daemon RSS** | `18,260 KB` (`browser-reap`) | `2,752 KB` (`__daemon`, `48 KB` data) | **6.64x less RSS** |
+| **Chrome Tree Footprint** | `2,996,048 KB` (14 procs) | `124,284 KB` (1 proc) | **24.11x less RSS** |
+| **Binary Size** | `10.70 MB` (`11,223,040 B`) | `953 KB` | **11.50x smaller** |
+| **Docs Page `snapshot` Tokens** | `3,952 chars` (~988 tok) | `274 chars` (~69 tok) | **14.42x fewer tokens** |
+| **Batch `flow` Output Tokens** | `1,970 chars` (~493 tok) | `316 chars` (~79 tok) | **6.23x fewer tokens** |
+| **Portal `snapshot` Tokens** | `1,637 chars` (~409 tok) | `508 chars` (~127 tok) | **3.22x fewer tokens** |
+| **Button / Dynamic File Upload** | Failed (`-32000`) | Works + DOM/HTTP/UI verified | **Solved (30m+ stall → <100ms)** |
+
+---
+
+## Problems Observed in `v0.1.4` (Root-Cause Analysis)
+
+During agent workflows (notably file upload + confirmation flows that previously stalled for 30+ minutes), benchmarking and source inspection of `v0.1.4` exposed seven root causes:
+
+1. **Hidden `<input type="file">` Invisible in `snapshot`**: `snapshot` skipped every element with `rect.width === 0`, `display: none`, or `visibility: hidden`. Modern portals hide the real file `<input>` and expose a styled `<button>`, `<label>`, or dropzone—leaving agents unable to discover the input ref.
+2. **`upload` Failed on Triggers & Dynamic Inputs**: `v0.1.4` only ran `DOM.querySelector` + `DOM.setFileInputFiles`. Passing an upload button, label, or dropzone failed with `devtools error -32000: Node is not a file input element`. Clicking a button that creates an unattached `document.createElement('input')` could never be targeted by selector at all.
+3. **No Upload Verification or Frame/Shadow DOM Support**: `upload` returned success without verifying `input.files.length`, whether `input`/`change` listeners triggered a network `POST`/`PUT`/`PATCH`, or whether UI/DOM state updated. It also ignored iframes (`--frame`) and Shadow DOM.
+4. **Per-Invocation Browser Handshake & Heavy Reaper**: Every CLI command spawned an ~18 MB Go binary, re-parsed session state, opened a fresh HTTP/WebSocket handshake to Chrome, re-attached the target, re-injected stealth JS + emulation overrides, and left an ~18 MB `browser-reap` daemon running.
+5. **Slow Cold Discovery & Process Sprawl**: `v0.1.4` missed Playwright-cached Chromium binaries (`/ms-playwright`), polled `/json/version` over HTTP, and launched Chrome without `--no-zygote` or `--renderer-process-limit=1`, spawning 14 processes (~3.0 GB aggregate RSS across processes).
+6. **Hardcoded Human Delays on Every Action**: Default `type` slept `28–85 ms` per character (`1,124–1,623 ms` for 14–19 chars) and `click` ran 6–28 mouse interpolation steps plus an unconditional `250 ms` sleep (`776–792 ms` per click).
+7. **Token Bloat in `snapshot` and `eval`**: `snapshot` dumped up to `4,000` characters of raw `innerText` (duplicating nav links, buttons, and full table cells already listed in `@refs`), `eval` pretty-printed JSON, and there was no batch runner—forcing multi-round agent turns.
+
+---
+
+## Architecture & Engineering Decisions (`v0.2.0`)
+
+### 1. Zero-Dependency Pure-Rust Core (`musl` Static Binary)
+- **Decision**: Implemented JSON parsing/serialization (`src/json.rs`), RFC 6455 WebSocket + localhost HTTP (`src/ws.rs`), SHA-1 & Base64 (`src/util.rs`), SSRF network guard (`src/netguard.rs`), credential store (`src/auth.rs`), CDP driver (`src/cdp.rs`), Chrome launcher (`src/chrome.rs`), Unix daemon (`src/daemon.rs`), and CLI (`src/cli.rs`) using **only Rust `std` + thin `libc` FFI (`setsid`, `kill`, `poll`)**.
+- **Observation**: Zero external crates compiles cleanly in ~15s and produces a **953 KB** static `x86_64-unknown-linux-musl` binary with zero runtime shared-library overhead. Switching from glibc dynamic linking (`3,984 KB` idle RSS) to static `musl` cut daemon RSS down to **`2,040 KB` idle / `2,752 KB` active** (`48 KB` `VmData`).
+
+### 2. Single-Threaded `poll()` Daemon + Lean CDP State
+- **Decision**: Instead of connecting a fresh WebSocket per CLI command (and running a separate Go `browser-reap` watcher), `ocellus __daemon` binds `$DATA_DIR/browser/daemon.sock` (`0600`) and keeps Chromium + the flattened CDP session warm across invocations.
+- **Observation**: Using a single-threaded `poll(&lfd, 1, 10_000)` loop eliminates the watchdog thread stack/TLS/arena entirely (`Threads: 1`, `0%` idle CPU). Early builds buffered 256 full parsed CDP `Json` event trees and waited 2s on a zombie Chrome PID during `close` (`2,071 ms`) because `kill(pid, 0)` succeeded on unreaped child zombies. Fixing both—retaining only 16 `Page.*` method names + 32 compact `NetEntry` records, and calling `child.try_wait()` with process-group `SIGTERM`/`SIGKILL` (`kill_chrome_child`)—cut `close` from `2,071 ms` to **`47 ms`** and kept daemon memory at **`2,752 KB`**.
+
+### 3. Lean Chromium Discovery & Process Footprint
+- **Decision**: Extended binary discovery in `src/chrome.rs` to check `OCELLUS_BROWSER`, system paths, `PATH`, **Playwright browser caches** (`PLAYWRIGHT_BROWSERS_PATH`, `/ms-playwright`, `~/.cache/ms-playwright`), cached Chrome-for-Testing directories, and `curl`+`unzip` fallback. Added stderr pipe parsing for `DevTools listening on ws://...` (eliminating `/json/version` polling) and lean flags (`--no-zygote`, `--renderer-process-limit=1`, `--js-flags=--max-old-space-size=128`, `--disable-background-networking`, `--disable-extensions`, `--disable-sync`, `--disable-component-update`).
+- **Observation**: Reusing `/ms-playwright/chrome-headless-shell` with lean flags dropped cold start + open from `13,047 ms` to **`344 ms` (37.9x)** and shrank the Chrome process tree from `14 procs / 2,996,048 KB` to **`1 proc / 124,284 KB` (24.1x)**.
+
+### 4. Universal 4-Strategy `upload` + Built-In Verification
+- **Decision**: `CdpDriver::upload` (`src/cdp.rs`) runs a 4-strategy resolution pipeline plus automatic confirmation:
+  1. **Direct `<input type="file">`** (visible or hidden, including `@ref` and Shadow DOM) via `Runtime.evaluate` → `objectId` → `DOM.setFileInputFiles`, then dispatches bubbling/composed `input` + `change` events.
+  2. **Associated `<label>`** (`el.control` or `el.htmlFor`) resolved to its underlying file input.
+  3. **Custom Upload Buttons / Dropzones / Dynamic Unattached Inputs**: Arms CDP `Page.setInterceptFileChooserDialog(true)`, clicks the target, catches `Page.fileChooserOpened`, and attaches files directly via `DOM.setFileInputFiles(backendNodeId)` or `Page.handleFileChooser(accept)`.
+  4. **Nearby/Enclosing Fallback & Selectorless Auto-Discovery**: Checks descendant/form/parent `input[type="file"]` or scans main document + Shadow DOM automatically when no selector is provided (`ocellus upload file.txt`).
+- **Verification**: Records pre-upload live status parts (`[role="status"]`, `[role="alert"]`, `[aria-live]`, `.status`, `#status`, etc.) and `net_seq`, attaches files, optionally clicks `--submit <sel>`, settles on pending `POST`/`PUT`/`PATCH` requests (failing loudly on network errors or HTTP `>= 400`), and reports **only newly changed** UI status text plus HTTP status or DOM filename presence.
+- **Standalone `verify`**: Added `ocellus verify <text|selector|url|file|status> <expected> [--timeout ms] [--not]` to assert asynchronous outcomes without dumping whole pages.
+
+### 5. Fast Direct Input by Default, `--human` Opt-In
+- **Decision**: Default `click` dispatches immediate CDP mouse move/press/release with a `10 ms` microtask settle; default `type` clears the control and uses CDP `Input.insertText` with native prototype-setter verification (so React/Vue controlled inputs update reliably). Pass `--human` or `OCELLUS_HUMAN=1` when realistic Bezier mouse paths and randomized keystroke intervals are required.
+- **Observation**: Reduced `type` from `1,623 ms` → **`17 ms`** and `click` from `792 ms` → **`~15–25 ms`**.
+
+### 6. Low-Token Output & Single-Call Batch `flow`
+- **Decision**:
+  - `snapshot` packs `<nav>` links onto a single compact line (`nav: @1 Label | @2 Label ...`), omits `<select>` option concatenation in control labels, shows hidden `input[type=file]` (`(hid)`), summarizes tables as `table(Nr): col1|col2|...` (headers only by default), omits verbose nav prose unless `--full` is passed, and supports `--diff` to output only `+`/`-` deltas against the cached prior snapshot.
+  - `eval` emits compact single-line JSON by default (`--pretty` optional).
+  - `flow` / `batch` executes semicolon-separated steps, JSON command arrays, `--file`, or stdin (`-`) inside a single daemon RPC round-trip, halting cleanly on the first failing step (or continuing with `--continue-on-error`).
+
+---
+
+## Full Benchmark Results (`v0.1.4` vs `v0.2.0`)
+
+Measured against a local HTTP portal (`PORTAL_HTML`: 8 nav links, form with title input, `<select>`, hidden `input[type=file]`, button/label/dynamic triggers, 13-row table, iframe) and a 12-section API docs page (`DOCS_HTML`):
+
+### Step-by-Step Timing & Output Size (`PORTAL_HTML`)
+
+| Step | `v0.1.4` Time | `v0.1.4` Output | `v0.2.0` Time | `v0.2.0` Output |
+| --- | --- | --- | --- | --- |
+| `open` (cold start) | `13,047 ms` | `95 chars` | `344 ms` | `57 chars` |
+| `open` (warm tab) | `200 ms` | `95 chars` | `47 ms` | `63 chars` |
+| `snapshot` | `34 ms` | `1,637 chars` | `11 ms` | `508 chars` |
+| `type #titleInput "Q4 Report 2026"` | `1,623 ms` | `43 chars` | `17 ms` | `24 chars` |
+| `upload` (+ `--submit #submitBtn`) | `47 ms` (`#hiddenFile` only; `#chooseBtn`/`#dynBtn` failed) | `35 chars` (unverified) | `84 ms` (`#chooseBtn` + submit + net/UI verify) | `150 chars` (full proof) |
+| `click #submitBtn` | `792 ms` | `81 chars` | *(merged via `--submit`)* | — |
+| `text #status` / `verify text` | `35 ms` | `65 chars` | `7 ms` | `41 chars` |
+| `close` | `133 ms` | `14 chars` | `47 ms` | `14 chars` |
+| **Warm Workflow Total** | **`2,864 ms`** | **`1,970 chars` (~493 tok)** | **`213 ms` (step) / `169 ms` (`flow`)** | **`800 chars` (step) / `316 chars` (`flow`)** |
+
+### Functional Upload Matrix Verified in `v0.2.0`
+
+| Upload Pattern | `v0.1.4` | `v0.2.0` Timing & Verification |
+| --- | --- | --- |
+| `upload #chooseBtn file --submit #submitBtn` | Failed (`-32000`) | `92 ms` — `POST /api/upload 200`, UI diff verified |
+| `upload #dynBtn file` (unattached JS `createElement('input')`) | Failed (`-32000`) | `70 ms` — `POST /api/upload 200`, UI diff verified |
+| `upload file` (selectorless auto-discover hidden input) | Unsupported | `49 ms` — `auto:input[file] \| files=1 \| dom=ok` |
+| `upload #lblFile file` (`<label for=...>`) | Failed (`-32000`) | `54 ms` — `#lblFile->input[file] \| files=1 \| dom=ok` |
+| `upload --frame subFrame #fFile file` (inside `<iframe>`) | Unsupported | `16 ms` — iframe `change` verified via `text --frame` |
+
+---
+
+## Build & Test
+
+```bash
+# Standard release build
+cargo build --release
+
+# Static musl release build (953 KB, zero runtime dependencies)
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+
+# Run unit tests
+cargo test
+```
+
+The compiled binary is at `target/release/ocellus` (or `target/x86_64-unknown-linux-musl/release/ocellus`).
+
+---
+
+## Usage Overview
+
+```text
+ocellus open <url>|--file <path> [--allow-local] [--fresh] [--wait ms] [--mobile|--viewport WxH]
+ocellus snapshot [--max n] [--text-max n] [--selector s] [--diff] [--full] [--json]
+ocellus text [sel] [--max n]
+ocellus html [sel] [--raw] [--max n]
+ocellus click <@ref|sel> [--human] [--wait ms]
+ocellus type <@ref|sel> <text>... [--submit] [--human]
+ocellus upload [@ref|sel] <file>... [--submit <@ref|sel>] [--wait ms] [--timeout ms]
+ocellus verify <text|selector|url|file|status> <expected> [--timeout ms] [--not]
+ocellus flow "open http://127.0.0.1:8080 --allow-local ; upload #chooseBtn doc.pdf --submit #go ; verify text Uploaded"
+ocellus download [sel] [--url u] [--path dir] [--allow-local]
+ocellus select <@ref|sel> <value> | press <key> [--to sel] | hover <@ref|sel> | scroll <dir|sel>
+ocellus wait <@ref|sel> [--timeout ms] [--hidden] | back | forward | reload [--fresh]
+ocellus extract [--links|--tables] [--csv|--md|--json]
+ocellus frame list | ocellus <click|type|select|upload|text|html|eval> --frame <name|idx|url> ...
+ocellus eval [--pretty] <js> | shot [path] [--full] [--selector s] | viewport [<WxH>]
+ocellus auth <add|list|remove> ... | login [url] [--user u --pass p]
+ocellus status | close | version
+```
+
+See [`AGENTS.md`](AGENTS.md) for detailed agent usage instructions, feature patterns, and environment variables.
+
+## License
+
+PolyForm Noncommercial 1.0.0. See [`LICENSE`](LICENSE).

@@ -1,0 +1,12 @@
+[package]
+name = "ocellus"
+version = "0.2.0"
+edition = "2021"
+description = "Fast, token-efficient headless/headed Chromium CLI over CDP for AI agents"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
