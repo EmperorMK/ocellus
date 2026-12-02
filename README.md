@@ -146,7 +146,7 @@ ocellus auth <add|list|remove> ... | login [url] [--user u --pass p]
 ocellus status | close | version
 ```
 
-See [`AGENTS.md`](AGENTS.md) for detailed agent usage instructions, feature patterns, and environment variables.
+See [`BUILD.md`](BUILD.md) for exact build tools, flags, and directory placement, and [`AGENTS.md`](AGENTS.md) for agent usage patterns and environment variables.
 
 ## License
 
