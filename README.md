@@ -2,13 +2,13 @@
   <img src="assets/logo.jpg" alt="Ocellus logo" width="640">
 </p>
 
-# Ocellus (Rust Edition)
+# Ocellus
 
 **Ocellus** drives a real Chromium browser over the Chrome DevTools Protocol (CDP) from the shell—built specifically for AI agents and automation scripts that need fast, deterministic browser control with minimal context-window overhead.
 
-`ocellus-rust` (`v0.2.0`) is a complete pure-Rust rewrite (zero external crates) of the original Go implementation (`v0.1.4`), solving critical agent blockers around file uploads, verification, latency, memory footprint, and token efficiency.
+`ocellus` (`v0.2.0`) is a complete pure-Rust rewrite (zero external crates) of the original Go implementation (`v0.1.4`), solving critical agent blockers around file uploads, verification, latency, memory footprint, and token efficiency.
 
-> **Note:** The original Go variant (`ocellus`) has been made private. Based on the performance benchmarks, memory measurements, token efficiency gains, and end-to-end reliability observations documented below, this Rust variant (`ocellus-rust`) is the superior replacement for both interactive scripts and long-horizon AI agents.
+> **Note:** The original Go variant (`ocellus-go`) has been made private. Based on the performance benchmarks, memory measurements, token efficiency gains, and end-to-end reliability observations documented below, this Rust implementation (`ocellus`) is the superior replacement for both interactive scripts and long-horizon AI agents.
 
 ---
 

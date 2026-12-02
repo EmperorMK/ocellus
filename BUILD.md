@@ -1,6 +1,6 @@
 # Building Ocellus from Source (`BUILD.md`)
 
-This guide documents the exact toolchain, compiler flags, directory layout, binary placement, and runtime dependencies required to build and run `ocellus-rust` (`v0.2.0`) from source.
+This guide documents the exact toolchain, compiler flags, directory layout, binary placement, and runtime dependencies required to build and run `ocellus` (`v0.2.0`) from source.
 
 ---
 
@@ -36,7 +36,7 @@ rustup target add x86_64-unknown-linux-musl
 Cargo expects the manifest and source tree in the repository root as follows:
 
 ```text
-ocellus-rust/
+ocellus/
 ├── Cargo.toml          # Package metadata & [profile.release] optimization flags
 ├── Cargo.lock          # Lockfile (version 4, zero external dependencies)
 ├── .gitignore          # Excludes target/, /ocellus binary, dist/
@@ -86,7 +86,7 @@ strip = true
 
 ### Build Commands
 
-From inside the `ocellus-rust/` repository root (or using `--manifest-path path/to/Cargo.toml`):
+From inside the `ocellus/` repository root (or using `--manifest-path path/to/Cargo.toml`):
 
 1. **Recommended Static `musl` Build** (`953 KB` binary, `~2.0–2.8 MB` daemon RSS, zero `libc.so` dependency):
    ```bash
