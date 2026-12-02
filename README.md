@@ -8,6 +8,8 @@
 
 `ocellus-rust` (`v0.2.0`) is a complete pure-Rust rewrite (zero external crates) of the original Go implementation (`v0.1.4`), solving critical agent blockers around file uploads, verification, latency, memory footprint, and token efficiency.
 
+> **Note:** The original Go variant (`ocellus`) has been made private. Based on the performance benchmarks, memory measurements, token efficiency gains, and end-to-end reliability observations documented below, this Rust variant (`ocellus-rust`) is the superior replacement for both interactive scripts and long-horizon AI agents.
+
 ---
 
 ## Executive Summary: `v0.1.4` (Go) vs `v0.2.0` (Rust)
