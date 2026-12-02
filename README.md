@@ -137,9 +137,12 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 # Run unit tests
 cargo test
+
+# Run the self-contained baseline benchmark on your machine (--json supported)
+./benchmark-baseline.sh
 ```
 
-The compiled binary is at `target/release/ocellus` (or `target/x86_64-unknown-linux-musl/release/ocellus`).
+The compiled binary is at `target/release/ocellus` (or `target/x86_64-unknown-linux-musl/release/ocellus`). Use `./benchmark-baseline.sh --bin <path>` to target a specific binary or `--json` for machine-readable output.
 
 ---
 
