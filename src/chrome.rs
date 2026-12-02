@@ -121,28 +121,138 @@ fn find_downloaded_cft() -> Option<PathBuf> {
         .collect();
     dirs.sort();
     dirs.reverse();
-    let rels = [
+    let chrome_rels = [
         "chrome-linux64/chrome",
         "chrome-linux/chrome",
         "chrome",
         "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
         "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
     ];
-    for d in dirs {
-        for r in rels {
-            let p = d.join(r);
-            if is_executable(&p) {
-                return Some(p);
+    let shell_rels = [
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-x64/chrome-headless-shell",
+    ];
+    let passes: &[&[&str]] = if headless_shell_preferred() {
+        &[&shell_rels, &chrome_rels]
+    } else {
+        &[&chrome_rels]
+    };
+    for rels in passes {
+        for d in &dirs {
+            for r in *rels {
+                let p = d.join(r);
+                if is_executable(&p) {
+                    return Some(p);
+                }
             }
         }
     }
     None
 }
 
+fn headless_shell_preferred() -> bool {
+    !env_true("OCELLUS_HEADED")
+}
+
+fn find_headless_shell_installed() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(p) = env::var("PLAYWRIGHT_BROWSERS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    roots.push(PathBuf::from("/ms-playwright"));
+    roots.push(home_dir().join(".cache").join("ms-playwright"));
+    roots.push(browser_dir());
+    let rels = [
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-x64/chrome-headless-shell",
+    ];
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for rel in rels {
+            let p = root.join(rel);
+            if is_executable(&p) {
+                return Some(p);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&root) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                for rel in rels {
+                    let p = d.join(rel);
+                    if is_executable(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_browser_shared_libs(binary: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let ldd = match find_in_path("ldd") {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let out = match Command::new(&ldd)
+        .arg(binary)
+        .env("LD_LIBRARY_PATH", build_library_path())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Ok(()),
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.contains("not found") {
+            if let Some(first) = line.split_whitespace().next() {
+                missing.push(first.to_string());
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "browser {} is missing shared libraries: {}. install them once with: apt-get install -y libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2 (or your distro's equivalent), or set OCELLUS_BROWSER to another binary",
+        binary.display(),
+        missing.join(" ")
+    ))
+}
+
 pub fn resolve_browser_binary() -> Result<PathBuf, String> {
     if let Ok(explicit) = env::var("OCELLUS_BROWSER") {
         let p = PathBuf::from(explicit.trim());
         if !explicit.trim().is_empty() && is_executable(&p) {
+            return Ok(p);
+        }
+    }
+    if headless_shell_preferred() {
+        if let Some(p) = find_in_path("chrome-headless-shell") {
+            return Ok(p);
+        }
+        if let Some(p) = find_headless_shell_installed() {
             return Ok(p);
         }
     }
@@ -173,6 +283,7 @@ pub fn resolve_browser_binary() -> Result<PathBuf, String> {
 }
 
 fn download_cft_browser() -> Result<PathBuf, String> {
+    let shell = headless_shell_preferred();
     let platform = if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
             "mac-arm64"
@@ -199,10 +310,13 @@ fn download_cft_browser() -> Result<PathBuf, String> {
         .get("version")
         .and_then(|v| v.as_str())
         .ok_or("missing Stable version")?;
+    let dl_key = if shell { "chrome-headless-shell" } else { "chrome" };
     let dl_arr = stable
-        .get_path(&["downloads", "chrome"])
+        .get_path(&["downloads", dl_key])
         .and_then(|v| v.as_arr())
-        .ok_or("missing chrome downloads array")?;
+        .ok_or_else(|| {
+            format!("missing {dl_key} downloads array in the chrome-for-testing index")
+        })?;
     let url = dl_arr
         .iter()
         .find(|entry| entry.get("platform").and_then(|v| v.as_str()) == Some(platform))
@@ -210,9 +324,28 @@ fn download_cft_browser() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no chrome-for-testing download for {platform}"))?;
 
     let bdir = browser_dir();
+    if let Some(s) = bdir.to_str() {
+        let tmp_root = env::temp_dir().to_string_lossy().to_string();
+        if s == tmp_root || s.starts_with(&format!("{tmp_root}/")) {
+            return Err(format!(
+                "refusing to cache the browser under {s}: a tmp directory is wiped on restart. set OCELLUS_HOME to a persistent directory, e.g. export OCELLUS_HOME=\"$HOME/.config/ocellus\""
+            ));
+        }
+    }
+    let missing_tools: Vec<&str> = ["curl", "unzip"]
+        .into_iter()
+        .filter(|t| find_in_path(t).is_none())
+        .collect();
+    if !missing_tools.is_empty() {
+        return Err(format!(
+            "cannot download a browser: {} missing from PATH. install once with: apt-get install -y curl unzip (or your distro's equivalent)",
+            missing_tools.join(" and ")
+        ));
+    }
     fs::create_dir_all(&bdir).map_err(|e| format!("create browser dir: {e}"))?;
-    let zip_path = bdir.join(format!("cft-{version}.zip"));
-    let root_dir = bdir.join(format!("cft-{version}"));
+    let prefix = if shell { "chs" } else { "cft" };
+    let zip_path = bdir.join(format!("{prefix}-{version}.zip"));
+    let root_dir = bdir.join(format!("{prefix}-{version}"));
 
     let dl_status = Command::new("curl")
         .args(["-fsSL", "-o"])
@@ -235,10 +368,13 @@ fn download_cft_browser() -> Result<PathBuf, String> {
     if !unzip_status.success() {
         return Err("failed to unpack downloaded browser".to_string());
     }
-    let bin = match platform {
-        "linux64" => root_dir.join("chrome-linux64/chrome"),
-        "mac-arm64" => root_dir.join("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
-        _ => root_dir.join("chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+    let bin = match (platform, shell) {
+        ("linux64", true) => root_dir.join("chrome-headless-shell-linux64/chrome-headless-shell"),
+        ("linux64", false) => root_dir.join("chrome-linux64/chrome"),
+        ("mac-arm64", true) => root_dir.join("chrome-headless-shell-mac-arm64/chrome-headless-shell"),
+        ("mac-arm64", false) => root_dir.join("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        (_, true) => root_dir.join("chrome-headless-shell-mac-x64/chrome-headless-shell"),
+        (_, false) => root_dir.join("chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
     };
     if !bin.exists() {
         return Err("downloaded archive missing browser binary".to_string());
@@ -341,6 +477,7 @@ pub struct LaunchedChrome {
 
 pub fn launch_chrome() -> Result<LaunchedChrome, String> {
     let binary = resolve_browser_binary()?;
+    check_browser_shared_libs(&binary)?;
     let bdir = browser_dir();
     fs::create_dir_all(&bdir).map_err(|e| format!("create browser dir: {e}"))?;
 

@@ -33,7 +33,7 @@ Core:
   open <url>|--file <p> [--allow-local] [--fresh] [--wait ms] [--mobile|--viewport WxH]
   snapshot [--max n] [--text-max n] [--selector s] [--diff] [--full] [--json]
   text [sel] [--max n]             html [sel] [--raw] [--max n]
-  click <@ref|sel> [--wait ms]     type <@ref|sel> <text>... [--submit]
+  click <@ref|sel> [--wait ms] [--force]     type <@ref|sel> <text>... [--submit]
   upload [@ref|sel] <file>... [--submit <@ref|sel>] [--wait ms] [--timeout ms]
   verify <text|selector|url|file|status> <expected> [--timeout ms] [--not]
   download [sel] [--url u] [--path dir] [--allow-local]
@@ -339,13 +339,13 @@ pub fn execute_command_with_driver(
             drv.html(pos.first().map(|s| s.as_str()), flags.has("raw"), max_chars)
         }
         "click" => {
-            let (pos, flags) = split_flags(rest, &["human"], &["wait"])?;
+            let (pos, flags) = split_flags(rest, &["human", "force"], &["wait"])?;
             if pos.len() != 1 {
                 return Err("click requires one @ref or CSS selector".to_string());
             }
             let wait_ms = flags.int_val("wait")?.max(0) as u64;
             let drv = holder.ensure_driver()?;
-            drv.click(&pos[0], flags.has("human"), wait_ms)
+            drv.click(&pos[0], flags.has("human"), flags.has("force"), wait_ms)
         }
         "type" => {
             let (pos, flags) = split_flags(rest, &["submit", "human"], &[])?;

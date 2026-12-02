@@ -996,14 +996,14 @@ impl CdpDriver {
         }
     }
 
-    pub fn click(&mut self, target: &str, human: bool, wait_ms: u64) -> Result<String, String> {
+    pub fn click(&mut self, target: &str, human: bool, force: bool, wait_ms: u64) -> Result<String, String> {
         let before_url = self
             .eval_js("location.href")?
             .as_str()
             .unwrap_or("")
             .to_string();
         let before_parts = self.read_live_status_parts();
-        let note = self.run_with_ref_retry(target, |drv, tgt| drv.click_once(tgt, human))?;
+        let note = self.run_with_ref_retry(target, |drv, tgt| drv.click_once(tgt, human, force))?;
         if wait_ms > 0 {
             thread::sleep(Duration::from_millis(wait_ms));
         } else {
@@ -1029,7 +1029,7 @@ impl CdpDriver {
         Ok(out)
     }
 
-    fn click_once(&mut self, target: &str, human: bool) -> Result<String, String> {
+    fn click_once(&mut self, target: &str, human: bool, force: bool) -> Result<String, String> {
         let expr = Self::resolve_js_expr(target);
         let probe = self.eval_js(&format!(
             r#"(()=>{{
@@ -1046,7 +1046,9 @@ impl CdpDriver {
   document.addEventListener('mousedown',h,true);
   document.addEventListener('pointerdown',h,true);
   window.__ocellusClick.h=h;
-  return {{found:true,cx:cx,cy:cy,direct:direct}};
+  const vw=window.innerWidth||0, vh=window.innerHeight||0;
+  const inVp=cx>=0&&cx<=vw&&cy>=0&&cy<=vh;
+  return {{found:true,cx:cx,cy:cy,direct:direct,inVp:inVp}};
 }})()"#
         ))?;
         if !probe.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1055,12 +1057,23 @@ impl CdpDriver {
         let cx = probe.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let cy = probe.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let direct = probe.get("direct").and_then(|v| v.as_bool()).unwrap_or(true);
-
+        let in_vp = probe.get("inVp").and_then(|v| v.as_bool()).unwrap_or(true);
+        let forced = force || env_true("OCELLUS_FORCE");
+        if !in_vp && !forced {
+            return Err(format!(
+                "click {target}: element is outside the viewport ({cx},{cy}); scroll or resize first, or pass --force"
+            ));
+        }
         if !direct {
+            if !forced {
+                return Err(format!(
+                    "click {target}: ref stale or the element is obscured (the element under the pointer is not the target); re-snapshot and retry, or pass --force"
+                ));
+            }
             self.eval_js(&format!(
                 "(()=>{{const el={expr}; if(el) el.click(); const w=window.__ocellusClick; if(w&&w.h){{document.removeEventListener('click',w.h,true);document.removeEventListener('mousedown',w.h,true);document.removeEventListener('pointerdown',w.h,true);}} delete window.__ocellusClick; return true;}})()"
             ))?;
-            return Ok("dom-fallback:overlay".to_string());
+            return Ok("dom-fallback:overlay (forced)".to_string());
         }
 
         if human || env_true("OCELLUS_HUMAN") {
@@ -1443,7 +1456,7 @@ impl CdpDriver {
                         "Page.setInterceptFileChooserDialog",
                         Json::obj(vec![("enabled", Json::Bool(true))]),
                     )?;
-                    let click_res = self.click_once(tgt, false);
+                    let click_res = self.click_once(tgt, false, env_true("OCELLUS_FORCE"));
                     // Wait for Page.fileChooserOpened up to 800ms
                     let fc_deadline = Instant::now() + Duration::from_millis(800);
                     while self.file_choosers.is_empty() && Instant::now() < fc_deadline {
@@ -1577,7 +1590,7 @@ impl CdpDriver {
 
         // Optional immediate submit
         if let Some(sub) = submit_target {
-            self.click_once(sub, false)?;
+            self.click_once(sub, false, env_true("OCELLUS_FORCE"))?;
         }
 
         // Smart settle: wait_ms if specified, else pump briefly for triggered fetch/XHR uploads or DOM updates
@@ -2134,7 +2147,7 @@ impl CdpDriver {
         if let Some(u) = url {
             let _ = self.navigate(u);
         } else if let Some(sel) = selector {
-            self.click_once(sel, false)?;
+            self.click_once(sel, false, env_true("OCELLUS_FORCE"))?;
         }
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut last_name = String::new();
