@@ -228,6 +228,7 @@ ocellus eval --frame subFrame "document.title"
 | `OCELLUS_HUMAN` | Set `1`/`true` to enable human-paced mouse curves and keystroke timing globally |
 | `OCELLUS_STEALTH` | Set `0`/`false` to disable stealth navigator/WebGL spoofing |
 | `OCELLUS_UA` / `OCELLUS_LANG` / `OCELLUS_TZ` | Override User-Agent, `Accept-Language`/locale, or timezone ID |
+| `OCELLUS_RSS_LOG` | Set `1`/`true` to sample peak Chrome tree RSS per command into `$OCELLUS_HOME/browser.log` (diagnostic only; off by default so warm commands stay in single-digit ms) |
 
 ---
 

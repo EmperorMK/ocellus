@@ -525,6 +525,16 @@ pub fn launch_chrome() -> Result<LaunchedChrome, String> {
     ];
     if !headed {
         args.push("--no-zygote".to_string());
+        // Keep the GPU and network services in the browser process instead
+        // of spawning a gpu-process and a network utility process. With
+        // --disable-gpu already set there is nothing for a separate GPU
+        // process to accelerate, and the two extra processes cost roughly
+        // 130 MB of summed RSS and most of the cold-start latency.
+        // Measured on chrome-headless-shell: 4 procs / 332 MB summed RSS /
+        // 167 ms to DevTools, down to 2 procs / 203 MB / 83 ms.
+        args.push("--in-process-gpu".to_string());
+        args.push("--disable-software-rasterizer".to_string());
+        args.push("--enable-features=NetworkServiceInProcess2".to_string());
         if !is_headless_shell {
             args.push("--headless=new".to_string());
         }

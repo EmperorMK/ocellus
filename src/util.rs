@@ -379,6 +379,13 @@ mod tests {
         assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         assert_eq!(base64_decode(&base64_encode(b"ocellus")).unwrap(), b"ocellus");
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_rss_covers_self() {
+        assert!(tree_rss_kb(std::process::id() as i32) > 0);
+        assert_eq!(tree_rss_kb(-1), 0);
+    }
 }
 
 pub fn cgroup_memory_limit_bytes() -> Option<u64> {
@@ -439,44 +446,31 @@ fn rss_kb_of(pid: i32) -> u64 {
 }
 
 pub fn tree_rss_kb(root: i32) -> u64 {
-    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
-    let mut rss: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        for e in dir.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            let pid: i32 = match name.parse() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let after = match stat.rfind(')') {
-                Some(i) => &stat[i + 1..],
-                None => continue,
-            };
-            let mut it = after.split_whitespace();
-            let _state = it.next();
-            let ppid: i32 = match it.next().and_then(|s| s.parse().ok()) {
-                Some(p) => p,
-                None => continue,
-            };
-            let k = rss_kb_of(pid);
-            children.entry(ppid).or_default().push(pid);
-            rss.insert(pid, k);
-        }
-    }
+    // Walk only the browser's own descendants via
+    // /proc/<pid>/task/<tid>/children. Scanning all of /proc and building
+    // two HashMaps over every process on the box, ten times a second,
+    // cost far more than the number it produced was worth.
     let mut total = 0u64;
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
-    while let Some(p) = stack.pop() {
-        if !seen.insert(p) {
+    while let Some(pid) = stack.pop() {
+        if pid <= 0 || !seen.insert(pid) {
             continue;
         }
-        total += rss.get(&p).copied().unwrap_or(0);
-        if let Some(cs) = children.get(&p) {
-            stack.extend(cs.iter().copied());
+        total += rss_kb_of(pid);
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                let children_path = task.path().join("children");
+                if let Ok(s) = std::fs::read_to_string(children_path) {
+                    for tok in s.split_whitespace() {
+                        if let Ok(child) = tok.parse::<i32>() {
+                            if !seen.contains(&child) {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     total

@@ -185,23 +185,37 @@ fn handle_rpc(holder: &mut BrowserHolder, raw: &str) -> (i32, String, String, bo
         };
     }
 
-    let sampler = holder
-        .chrome
-        .as_ref()
-        .map(|c| c.pid)
-        .map(|pid| {
-            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
-            let peak = std::sync::Arc::new(AtomicU64::new(0));
+    // RSS sampling is a diagnostic, not part of the hot path: spawning a
+    // thread that scans /proc on every RPC costs CPU and allocator churn,
+    // and joining it after a plain 100 ms sleep used to put a ~100 ms floor
+    // under every warm command. Opt in with OCELLUS_RSS_LOG=1; even then the
+    // wait is interruptible so finishing a command never waits out the tick.
+    let sampler = if crate::util::env_true("OCELLUS_RSS_LOG") {
+        holder.chrome.as_ref().map(|c| c.pid).map(|pid| {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::{Arc, Condvar, Mutex};
+            let stop = Arc::new((Mutex::new(false), Condvar::new()));
+            let peak = Arc::new(AtomicU64::new(0));
             let (s2, p2) = (stop.clone(), peak.clone());
-            let t = thread::spawn(move || {
-                while !s2.load(Ordering::Relaxed) {
-                    p2.fetch_max(crate::util::tree_rss_kb(pid), Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(100));
+            let t = thread::spawn(move || loop {
+                p2.fetch_max(crate::util::tree_rss_kb(pid), Ordering::Relaxed);
+                let (lock, cvar) = &*s2;
+                let guard = lock.lock().unwrap();
+                if *guard {
+                    break;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap();
+                if *guard {
+                    break;
                 }
             });
             (stop, peak, t)
-        });
+        })
+    } else {
+        None
+    };
     let result = match execute_command_with_driver(holder, &args, cwd.as_deref()) {
         Ok(out) => (0, out, String::new(), false),
         Err(e) => {
@@ -213,7 +227,11 @@ fn handle_rpc(holder: &mut BrowserHolder, raw: &str) -> (i32, String, String, bo
     };
     if let Some((stop, peak, t)) = sampler {
         use std::sync::atomic::Ordering;
-        stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*stop;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
         let _ = t.join();
         crate::util::log_browser_rss(
             args.first().map(|s| s.as_str()).unwrap_or("?"),
