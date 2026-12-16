@@ -232,6 +232,8 @@ ocellus eval --frame subFrame "document.title"
 | `OCELLUS_PROXY` | Proxy URL, e.g. `http://user:pass@proxy.example.com:3128` or `socks5://127.0.0.1:1080`. For authenticated http(s) proxies the daemon runs a loopback bridge that adds the credential preemptively; it is never placed in Chrome's argument list. `off`/`direct` forces no proxy. When unset, `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) are honoured. Set it before the first command after `ocellus close`, the daemon reads it at browser launch |
 | `OCELLUS_PROXY_BYPASS` | Comma or semicolon separated hosts that skip the proxy (falls back to `NO_PROXY`); `localhost` and `127.0.0.1` always bypass |
 | `OCELLUS_IGNORE_CERT_ERRORS` | Set `1`/`true` to pass `--ignore-certificate-errors`, for MITM egress proxies whose CA Chrome does not trust or self-signed dev servers |
+| `OCELLUS_MIN_BROWSER_VERSION` | Minimum Chrome version to drive (default `159.0.8154.58`, CVE-2026-147886 fix); older discovered browsers skipped, older `OCELLUS_BROWSER` refused |
+| `OCELLUS_ALLOW_OLD_BROWSER` | Set `1`/`true` to bypass the minimum browser version floor |
 
 ---
 

@@ -25,6 +25,90 @@ const SYSTEM_CANDIDATES: &[&str] = &[
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
 ];
 
+/// Minimum browser version ocellus will drive. 159.0.8154.58 is the first
+/// build fixing CVE-2026-147886 (headless Chrome, public PoC 2026-12-11);
+/// ocellus exists to drive untrusted pages, so a stale cached or system
+/// browser must not be used silently. Override the floor with
+/// OCELLUS_MIN_BROWSER_VERSION, or bypass it entirely with
+/// OCELLUS_ALLOW_OLD_BROWSER=1.
+const MIN_BROWSER_VERSION: [u64; 4] = [159, 0, 8154, 58];
+
+fn parse_version(text: &str) -> Option<[u64; 4]> {
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let parts: Vec<&str> = token.trim_matches('.').split('.').collect();
+        if parts.len() == 4 {
+            let mut v = [0u64; 4];
+            let mut ok = true;
+            for (i, part) in parts.iter().enumerate() {
+                match part.parse::<u64>() {
+                    Ok(n) => v[i] = n,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn min_browser_version() -> [u64; 4] {
+    env::var("OCELLUS_MIN_BROWSER_VERSION")
+        .ok()
+        .and_then(|v| parse_version(&v))
+        .unwrap_or(MIN_BROWSER_VERSION)
+}
+
+fn format_version(v: [u64; 4]) -> String {
+    format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3])
+}
+
+/// Version reported by `<binary> --version`, with a hard 2s cap so a wedged
+/// binary cannot stall browser resolution.
+fn browser_version(binary: &Path) -> Option<[u64; 4]> {
+    let mut child = Command::new(binary)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    parse_version(&out)
+}
+
+/// True when the browser is at or above the floor. An unparseable version
+/// is allowed: exotic Chromium builds should not break, only known-old
+/// ones are refused.
+fn meets_version_floor(binary: &Path) -> bool {
+    if env_true("OCELLUS_ALLOW_OLD_BROWSER") {
+        return true;
+    }
+    match browser_version(binary) {
+        Some(v) => v >= min_browser_version(),
+        None => true,
+    }
+}
+
 fn is_executable(p: &Path) -> bool {
     if let Ok(meta) = fs::metadata(p) {
         if !meta.is_dir() && (meta.permissions().mode() & 0o111) != 0 {
@@ -246,21 +330,32 @@ pub fn resolve_browser_binary() -> Result<PathBuf, String> {
     if let Ok(explicit) = env::var("OCELLUS_BROWSER") {
         let p = PathBuf::from(explicit.trim());
         if !explicit.trim().is_empty() && is_executable(&p) {
-            return Ok(p);
+            if meets_version_floor(&p) {
+                return Ok(p);
+            }
+            return Err(format!(
+                "OCELLUS_BROWSER {} is version {}, below the minimum {} (CVE-2026-147886 fix). update it, unset OCELLUS_BROWSER to use a current browser, or set OCELLUS_ALLOW_OLD_BROWSER=1 to drive it anyway",
+                p.display(),
+                browser_version(&p).map(format_version).unwrap_or_else(|| "unknown".to_string()),
+                format_version(min_browser_version())
+            ));
         }
     }
+    // Discovered browsers below the floor are skipped, not used: resolution
+    // falls through to a fresh Chrome for Testing download.
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if headless_shell_preferred() {
         if let Some(p) = find_in_path("chrome-headless-shell") {
-            return Ok(p);
+            candidates.push(p);
         }
         if let Some(p) = find_headless_shell_installed() {
-            return Ok(p);
+            candidates.push(p);
         }
     }
     for cand in SYSTEM_CANDIDATES {
         let p = Path::new(cand);
         if is_executable(p) {
-            return Ok(p.to_path_buf());
+            candidates.push(p.to_path_buf());
         }
     }
     for bin in [
@@ -271,14 +366,19 @@ pub fn resolve_browser_binary() -> Result<PathBuf, String> {
         "chrome-headless-shell",
     ] {
         if let Some(p) = find_in_path(bin) {
-            return Ok(p);
+            candidates.push(p);
         }
     }
     if let Some(p) = find_playwright_browser() {
-        return Ok(p);
+        candidates.push(p);
     }
     if let Some(p) = find_downloaded_cft() {
-        return Ok(p);
+        candidates.push(p);
+    }
+    for p in candidates {
+        if meets_version_floor(&p) {
+            return Ok(p);
+        }
     }
     download_cft_browser()
 }
@@ -311,6 +411,16 @@ fn download_cft_browser() -> Result<PathBuf, String> {
         .get("version")
         .and_then(|v| v.as_str())
         .ok_or("missing Stable version")?;
+    if !env_true("OCELLUS_ALLOW_OLD_BROWSER") {
+        if let Some(v) = parse_version(version) {
+            if v < min_browser_version() {
+                return Err(format!(
+                    "latest Chrome for Testing stable is {version}, below the minimum {} (CVE-2026-147886 fix); set OCELLUS_BROWSER to a current browser or OCELLUS_ALLOW_OLD_BROWSER=1 to proceed anyway",
+                    format_version(min_browser_version())
+                ));
+            }
+        }
+    }
     let dl_key = if shell { "chrome-headless-shell" } else { "chrome" };
     let dl_arr = stable
         .get_path(&["downloads", dl_key])
@@ -945,6 +1055,19 @@ pub fn kill_chrome_child(child: &mut Child, pid: i32, profile_dir: &Path, temp_p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_floor_parsing() {
+        assert_eq!(
+            parse_version("Google Chrome for Testing 159.0.8154.59"),
+            Some([159, 0, 8154, 59])
+        );
+        assert_eq!(parse_version("Chromium 131.0.6778.204"), Some([131, 0, 6778, 204]));
+        assert_eq!(parse_version("no version here"), None);
+        assert!(parse_version("159.0.8154.57").unwrap() < MIN_BROWSER_VERSION);
+        assert!(parse_version("159.0.8154.58").unwrap() >= MIN_BROWSER_VERSION);
+        assert!(parse_version("160.0.1.2").unwrap() >= MIN_BROWSER_VERSION);
+    }
 
     #[test]
     fn proxy_parsing() {

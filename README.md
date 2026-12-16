@@ -244,6 +244,8 @@ ocellus open https://example.com
 | `OCELLUS_PROXY` | Proxy URL (`http`, `https`, `socks4`, `socks5`; scheme optional). `off`/`direct` forces no proxy. When unset, `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` and lowercase variants are honoured |
 | `OCELLUS_PROXY_BYPASS` | Bypass hosts, comma or semicolon separated (falls back to `NO_PROXY`); `localhost` and `127.0.0.1` always bypass |
 | `OCELLUS_IGNORE_CERT_ERRORS` | `1` passes `--ignore-certificate-errors`, for MITM egress proxies and self-signed dev servers |
+| `OCELLUS_MIN_BROWSER_VERSION` | Minimum Chrome version ocellus will drive (default `159.0.8154.58`, the CVE-2026-147886 fix); older discovered browsers are skipped for a fresh download, an older `OCELLUS_BROWSER` is refused |
+| `OCELLUS_ALLOW_OLD_BROWSER` | `1` bypasses the minimum browser version floor |
 | `OCELLUS_BROWSER` | Path to a specific Chromium / chrome-headless-shell binary |
 | `OCELLUS_HOME` | State directory (default `~/.config/ocellus`) |
 | `OCELLUS_HEADED` | `1` runs headed instead of headless |
