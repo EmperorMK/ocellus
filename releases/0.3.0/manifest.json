@@ -1,0 +1,12 @@
+{
+  "linux-amd64": {
+    "file": "ocellus-linux-amd64",
+    "url": "https://raw.githubusercontent.com/EmperorMK/ocellus/dist-v0.3.0/dist/ocellus-linux-amd64",
+    "sha256": "e259d81f337a4da2bd7c75824ec2604cdf0f98f0c36247a3d8daa69008a97d71"
+  },
+  "linux-arm64": {
+    "file": "ocellus-linux-arm64",
+    "url": "https://raw.githubusercontent.com/EmperorMK/ocellus/dist-v0.3.0/dist/ocellus-linux-arm64",
+    "sha256": "eb4d18328b6027917feceb57ca47653dfeb7e7b15246296e9bb12e6dc5de484b"
+  }
+}
