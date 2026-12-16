@@ -16,7 +16,7 @@ use crate::util::{
     resolve_path_from,
 };
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 const KNOWN_ACTIONS: &[&str] = &[
     "open", "snapshot", "text", "html", "click", "type", "upload", "verify", "download",
