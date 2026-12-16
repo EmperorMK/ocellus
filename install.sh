@@ -1,12 +1,12 @@
 #!/bin/sh
 # Install ocellus.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/EmperorMK/ocellus/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/EmperorMK/ocellus/main/install.sh | sh -s -- [VERSION] [--no-modify-path]
+#   curl -fsSL https://ocellus.auxlo.xyz/install.sh | sh
+#   curl -fsSL https://ocellus.auxlo.xyz/install.sh | sh -s -- [VERSION] [--no-modify-path]
 # Installs the ocellus binary into ~/.local/bin.
 set -eu
 
-BASE_URL="${OCELLUS_BASE_URL:-https://raw.githubusercontent.com/EmperorMK/ocellus/main}"
+BASE_URL="${OCELLUS_BASE_URL:-https://ocellus.auxlo.xyz}"
 TARGET="${OCELLUS_VERSION:-latest}"
 NO_MODIFY_PATH=""
 
@@ -17,7 +17,7 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 ocellus installer
 
-Usage: curl -fsSL https://raw.githubusercontent.com/EmperorMK/ocellus/main/install.sh | sh [-s -- [VERSION] [--no-modify-path]]
+Usage: curl -fsSL https://ocellus.auxlo.xyz/install.sh | sh [-s -- [VERSION] [--no-modify-path]]
   VERSION            Install a specific version (e.g. 0.3.0) instead of latest
   --no-modify-path   Do not add ~/.local/bin to your shell profile
 EOF

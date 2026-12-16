@@ -24,7 +24,7 @@
 Install the latest release (linux-amd64/arm64, checksum-verified):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/EmperorMK/ocellus/main/install.sh | sh
+curl -fsSL https://ocellus.auxlo.xyz/install.sh | sh
 ```
 
 Or build it (Rust toolchain only, zero external crates to fetch):
