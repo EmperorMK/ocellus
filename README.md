@@ -13,7 +13,7 @@
 
 **Ocellus** drives a real Chromium browser over the Chrome DevTools Protocol (CDP) from the shell, built specifically for AI agents and automation scripts that need fast, deterministic browser control with minimal context-window overhead.
 
-`ocellus` (`v0.2.0`) is a complete pure-Rust rewrite (zero external crates) of the original Go implementation (`v0.1.4`), solving critical agent blockers around file uploads, verification, latency, memory footprint, and token efficiency.
+`ocellus` (`v0.3.0`) is a complete pure-Rust rewrite (zero external crates) of the original Go implementation (`v0.1.4`), solving critical agent blockers around file uploads, verification, latency, memory footprint, and token efficiency. The Rust rewrite landed in `v0.2.0`; `v0.3.0` removed a hidden 100 ms floor from every warm command, leaned the headless Chrome tree to two processes, and added authenticated proxy support.
 
 > **Note:** The original Go variant (`ocellus-go`) has been made private. Based on the performance benchmarks, memory measurements, token efficiency gains, and end-to-end reliability observations documented below, this Rust implementation (`ocellus`) is the superior replacement for both interactive scripts and long-horizon AI agents.
 
@@ -85,7 +85,9 @@ Instead of treating browser control like a heavy test framework, Ocellus exposes
 
 ---
 
-## Executive Summary: `v0.1.4` (Go) vs `v0.2.0` (Rust)
+## Executive Summary: `v0.1.4` (Go) vs Rust Rewrite
+
+Benchmarks below were measured at `v0.2.0`, the first Rust release; `v0.3.0` is faster still on warm commands.
 
 | Metric | `v0.1.4` (Go) | `v0.2.0` (Rust Static `musl`) | Improvement |
 | --- | --- | --- | --- |
@@ -116,7 +118,7 @@ During agent workflows (notably file upload + confirmation flows that previously
 
 ---
 
-## Architecture & Engineering Decisions (`v0.2.0`)
+## Architecture & Engineering Decisions
 
 ### 1. Zero-Dependency Pure-Rust Core (`musl` Static Binary)
 - **Decision**: Implemented JSON parsing/serialization (`src/json.rs`), RFC 6455 WebSocket + localhost HTTP (`src/ws.rs`), SHA-1 & Base64 (`src/util.rs`), SSRF network guard (`src/netguard.rs`), credential store (`src/auth.rs`), CDP driver (`src/cdp.rs`), Chrome launcher (`src/chrome.rs`), Unix daemon (`src/daemon.rs`), and CLI (`src/cli.rs`) using **only Rust `std` + thin `libc` FFI (`setsid`, `kill`, `poll`)**.
@@ -151,7 +153,7 @@ During agent workflows (notably file upload + confirmation flows that previously
 
 ---
 
-## Full Benchmark Results (`v0.1.4` vs `v0.2.0`)
+## Full Benchmark Results (`v0.1.4` vs Rust, measured at `v0.2.0`)
 
 Measured against a local HTTP portal (`PORTAL_HTML`: 8 nav links, form with title input, `<select>`, hidden `input[type=file]`, button/label/dynamic triggers, 13-row table, iframe) and a 12-section API docs page (`DOCS_HTML`):
 

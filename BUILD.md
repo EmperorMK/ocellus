@@ -1,6 +1,6 @@
 # Building Ocellus from Source (`BUILD.md`)
 
-This guide documents the exact toolchain, compiler flags, directory layout, binary placement, and runtime dependencies required to build and run `ocellus` (`v0.2.0`) from source.
+This guide documents the exact toolchain, compiler flags, directory layout, binary placement, and runtime dependencies required to build and run `ocellus` (`v0.3.0`) from source.
 
 ---
 
@@ -132,7 +132,7 @@ install -m 0755 target/x86_64-unknown-linux-musl/release/ocellus ~/.local/bin/oc
 
 # Verify
 ocellus version
-# -> ocellus 0.2.0
+# -> ocellus 0.3.0
 ```
 
 Or system-wide:
