@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::json;
-use crate::util::{browser_dir, env_true, home_dir, kill_group_signal, process_alive, profile_dir_path, setsid};
+use crate::util::{base64_encode, browser_dir, env_true, home_dir, kill_group_signal, process_alive, profile_dir_path, setsid};
 
 const SYSTEM_CANDIDATES: &[&str] = &[
     "/opt/google/chrome/chrome",
@@ -467,6 +468,234 @@ pub fn profile_in_use(dir: &Path) -> bool {
     pid > 1 && process_alive(pid)
 }
 
+/// Proxy settings resolved from the environment.
+///
+/// Chrome does not read `http_proxy`-style env vars, so without this a
+/// proxied CI runner or corporate network is simply unreachable. The
+/// credential is kept out of the `--proxy-server` argument (process lists
+/// are world-readable): for an authenticated http(s) proxy the daemon runs
+/// a loopback bridge that adds `Proxy-Authorization` preemptively, because
+/// some egress proxies refuse the first unauthenticated CONNECT outright
+/// instead of issuing a 407 challenge Chrome could answer.
+pub struct ProxyConfig {
+    /// Value for `--proxy-server`, credentials stripped.
+    pub server: String,
+    /// Value for `--proxy-bypass-list`.
+    pub bypass: String,
+    pub auth: Option<(String, String)>,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse `scheme://[user[:pass]@]host[:port]` (scheme defaults to http).
+/// Errors never echo the credential back.
+pub fn parse_proxy(raw: &str) -> Result<Option<ProxyConfig>, String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || matches!(raw.to_ascii_lowercase().as_str(), "off" | "none" | "direct")
+    {
+        return Ok(None);
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("http".to_string(), raw),
+    };
+    if !matches!(scheme.as_str(), "http" | "https" | "socks4" | "socks5") {
+        return Err(format!(
+            "unsupported proxy scheme {scheme:?} (use http, https, socks4 or socks5)"
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let (auth, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) => {
+            let (user, pass) = match userinfo.split_once(':') {
+                Some((u, p)) => (percent_decode(u), percent_decode(p)),
+                None => (percent_decode(userinfo), String::new()),
+            };
+            (Some((user, pass)), hp)
+        }
+        None => (None, authority),
+    };
+    if host_port.is_empty() {
+        return Err("proxy URL has no host".to_string());
+    }
+    // Validate the port when present (host may be a bracketed IPv6 literal).
+    let port_part = if let Some(close) = host_port.rfind(']') {
+        host_port[close + 1..].strip_prefix(':')
+    } else {
+        host_port.rsplit_once(':').map(|(_, p)| p)
+    };
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "socks4" | "socks5" => 1080,
+        _ => 80,
+    };
+    let port = match port_part {
+        Some(p) => p
+            .parse::<u16>()
+            .map_err(|_| format!("proxy URL has an invalid port {p:?}"))?,
+        None => default_port,
+    };
+    let host = if let Some(close) = host_port.rfind(']') {
+        host_port[..=close].trim_matches(|c| c == '[' || c == ']').to_string()
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+            .to_string()
+    };
+    Ok(Some(ProxyConfig {
+        server: format!("{scheme}://{host_port}"),
+        bypass: proxy_bypass_list(),
+        auth,
+        scheme,
+        host,
+        port,
+    }))
+}
+
+fn proxy_bypass_list() -> String {
+    let raw = env::var("OCELLUS_PROXY_BYPASS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("NO_PROXY").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| env::var("no_proxy").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default();
+    let mut parts: Vec<String> = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    for p in raw.split(|c| c == ',' || c == ';' || c == ' ') {
+        let p = p.trim();
+        if !p.is_empty() && !parts.iter().any(|x| x == p) {
+            parts.push(p.to_string());
+        }
+    }
+    parts.join(";")
+}
+
+/// `OCELLUS_PROXY` wins; `OCELLUS_PROXY=off` forces a direct connection.
+/// When it is unset, fall back to the standard proxy env vars so proxied
+/// shells and CI runners work without extra configuration.
+pub fn proxy_config_from_env() -> Result<Option<ProxyConfig>, String> {
+    if let Ok(v) = env::var("OCELLUS_PROXY") {
+        if !v.trim().is_empty() {
+            return parse_proxy(&v);
+        }
+    }
+    for name in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(v) = env::var(name) {
+            if !v.trim().is_empty() {
+                return parse_proxy(&v);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Start a loopback bridge that forwards Chrome's proxy traffic to the
+/// upstream proxy with `Proxy-Authorization` added. Returns the
+/// `--proxy-server` value pointing at the bridge. The listener lives in
+/// the daemon for the browser's lifetime on a random loopback port.
+fn start_proxy_bridge(proxy: &ProxyConfig) -> Result<String, String> {
+    let (user, pass) = proxy.auth.clone().unwrap_or_default();
+    let auth_header = format!(
+        "Proxy-Authorization: Basic {}",
+        base64_encode(format!("{user}:{pass}").as_bytes())
+    );
+    let upstream = (proxy.host.clone(), proxy.port);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("proxy bridge bind: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("proxy bridge addr: {e}"))?
+        .port();
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(client) = conn else { continue };
+            let upstream = upstream.clone();
+            let auth_header = auth_header.clone();
+            thread::spawn(move || bridge_conn(client, upstream, auth_header));
+        }
+    });
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+fn bridge_conn(mut client: TcpStream, upstream: (String, u16), auth_header: String) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return;
+        }
+        match client.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines: Vec<&str> = head
+        .trim_end_matches("\r\n")
+        .split("\r\n")
+        .filter(|l| !l.to_ascii_lowercase().starts_with("proxy-authorization:"))
+        .collect();
+    lines.push(&auth_header);
+    let Ok(mut server) = TcpStream::connect((upstream.0.as_str(), upstream.1)) else {
+        return;
+    };
+    if server
+        .write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes())
+        .is_err()
+        || server.write_all(&buf[head_end..]).is_err()
+    {
+        return;
+    }
+    let Ok(mut client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut server_write) = server.try_clone() else {
+        return;
+    };
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut client_read, &mut server_write);
+        let _ = server_write.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut server, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+}
+
 pub struct LaunchedChrome {
     pub child: Child,
     pub pid: i32,
@@ -523,6 +752,21 @@ pub fn launch_chrome() -> Result<LaunchedChrome, String> {
         "--remote-debugging-port=0".to_string(),
         format!("--user-data-dir={}", profile_dir.display()),
     ];
+    let proxy = proxy_config_from_env()?;
+    if let Some(p) = &proxy {
+        let server = if p.auth.is_some() && matches!(p.scheme.as_str(), "http" | "https") {
+            start_proxy_bridge(p)?
+        } else {
+            p.server.clone()
+        };
+        args.push(format!("--proxy-server={server}"));
+        args.push(format!("--proxy-bypass-list={}", p.bypass));
+    }
+    if env_true("OCELLUS_IGNORE_CERT_ERRORS") {
+        // For MITM egress proxies whose CA Chrome does not trust, and for
+        // local dev servers with self-signed certs. Off by default.
+        args.push("--ignore-certificate-errors".to_string());
+    }
     if !headed {
         args.push("--no-zygote".to_string());
         // Keep the GPU and network services in the browser process instead
@@ -695,5 +939,36 @@ pub fn kill_chrome_child(child: &mut Child, pid: i32, profile_dir: &Path, temp_p
     }
     if temp_profile {
         let _ = fs::remove_dir_all(profile_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_parsing() {
+        let p = parse_proxy("http://user:p%40ss@proxy.example.com:3128")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.server, "http://proxy.example.com:3128");
+        assert_eq!(p.auth, Some(("user".to_string(), "p@ss".to_string())));
+        assert!(p.bypass.contains("localhost"));
+
+        let p = parse_proxy("socks5://127.0.0.1:1080").unwrap().unwrap();
+        assert_eq!(p.server, "socks5://127.0.0.1:1080");
+        assert_eq!(p.auth, None);
+
+        let p = parse_proxy("proxy.example.com:8080").unwrap().unwrap();
+        assert_eq!(p.server, "http://proxy.example.com:8080");
+
+        let p = parse_proxy("http://u:p@[::1]:3128").unwrap().unwrap();
+        assert_eq!(p.server, "http://[::1]:3128");
+
+        assert!(parse_proxy("off").unwrap().is_none());
+        assert!(parse_proxy("direct").unwrap().is_none());
+        assert!(parse_proxy("").unwrap().is_none());
+        assert!(parse_proxy("ftp://proxy.example.com:21").is_err());
+        assert!(parse_proxy("http://proxy.example.com:notaport").is_err());
     }
 }

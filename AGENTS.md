@@ -229,6 +229,9 @@ ocellus eval --frame subFrame "document.title"
 | `OCELLUS_STEALTH` | Set `0`/`false` to disable stealth navigator/WebGL spoofing |
 | `OCELLUS_UA` / `OCELLUS_LANG` / `OCELLUS_TZ` | Override User-Agent, `Accept-Language`/locale, or timezone ID |
 | `OCELLUS_RSS_LOG` | Set `1`/`true` to sample peak Chrome tree RSS per command into `$OCELLUS_HOME/browser.log` (diagnostic only; off by default so warm commands stay in single-digit ms) |
+| `OCELLUS_PROXY` | Proxy URL, e.g. `http://user:pass@proxy.example.com:3128` or `socks5://127.0.0.1:1080`. For authenticated http(s) proxies the daemon runs a loopback bridge that adds the credential preemptively; it is never placed in Chrome's argument list. `off`/`direct` forces no proxy. When unset, `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) are honoured. Set it before the first command after `ocellus close`, the daemon reads it at browser launch |
+| `OCELLUS_PROXY_BYPASS` | Comma or semicolon separated hosts that skip the proxy (falls back to `NO_PROXY`); `localhost` and `127.0.0.1` always bypass |
+| `OCELLUS_IGNORE_CERT_ERRORS` | Set `1`/`true` to pass `--ignore-certificate-errors`, for MITM egress proxies whose CA Chrome does not trust or self-signed dev servers |
 
 ---
 
